@@ -32,14 +32,16 @@ const twoSites = `{
       "hostnames": ["sandbox.example.com", "www.sandbox.example.com", "localhost"],
       "githubRepository": "RMYPG/edity-sandbox",
       "locale": "en",
-      "zitadelRole": "site:edity-sandbox"
+      "zitadelRole": "site:edity-sandbox",
+      "zitadelOrganizationId": "410000000000000001"
     },
     {
       "id": "fisioindoor",
       "hostnames": ["fisioindoor.example.com"],
       "githubRepository": "RMYPG/fisioindoor",
       "locale": "es",
-      "zitadelRole": "site:fisioindoor"
+      "zitadelRole": "site:fisioindoor",
+      "zitadelOrganizationId": "410000000000000002"
     }
   ]
 }`

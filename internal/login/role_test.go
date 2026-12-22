@@ -15,7 +15,7 @@ import (
 )
 
 var (
-	sandbox = site.Site{ID: "edity-sandbox", ZitadelRole: "site:edity-sandbox"}
+	sandbox = site.Site{ID: "edity-sandbox", ZitadelRole: "site:edity-sandbox", ZitadelOrganizationID: "410000000000000001"}
 	ana     = publish.Client{ID: "2200", Name: "Ana García"}
 )
 
@@ -33,7 +33,10 @@ func newZitadel(t *testing.T, z *oidctest.Provider) *login.Zitadel {
 
 func TestTheRoleCheckGivesUpWithItsContext(t *testing.T) {
 	z := oidctest.New(t, "337@edity")
-	z.SetAuthorizations(oidctest.Authorization{UserID: ana.ID, ProjectID: oidctest.ProjectID, Roles: []string{sandbox.ZitadelRole}})
+	z.SetAuthorizations(oidctest.Authorization{
+		UserID: ana.ID, UserOrganizationID: sandbox.ZitadelOrganizationID, OrganizationID: sandbox.ZitadelOrganizationID,
+		ProjectID: oidctest.ProjectID, Roles: []string{sandbox.ZitadelRole},
+	})
 	z.Hang = true
 	zitadel := newZitadel(t, z)
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
