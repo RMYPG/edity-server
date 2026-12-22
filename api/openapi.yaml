@@ -342,7 +342,8 @@ paths:
           headers:
             Set-Cookie:
               description: |
-                Sent only when the role is gone: clears the session cookie
+                Sent only when the Client no longer holds the role as
+                someone of the Site's organization: clears the session cookie
                 `edity_session` and the marker `edity`, with one `Set-Cookie`
                 header for each.
               schema:

@@ -319,8 +319,8 @@ func TestALoginBySomeoneOfAnotherOrganizationGetsNoSession(t *testing.T) {
 	}{
 		"asking for no organization": {person: outsider},
 		"asking for their own":       {person: outsider, org: fisioindoorOrg},
-		// Zitadel names an organization only when one was asked for, so the
-		// server can't tell whose Client this is.
+		// Zitadel then leaves out the person's organization, so the server
+		// can't tell whose Client this is.
 		"of the Site's organization, asking for none": {person: ana},
 		"with the Site's organization only as the one asked for": {person: ana, org: sandboxOrg, edit: func(claims map[string]any) {
 			claims["urn:zitadel:iam:user:resourceowner:id"] = fisioindoorOrg

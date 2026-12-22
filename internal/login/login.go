@@ -310,8 +310,8 @@ func (z *Zitadel) Finish(w http.ResponseWriter, r *http.Request, s site.Site) (s
 	}
 	if who.OrganizationID != s.ZitadelOrganizationID {
 		// The browser carried the scope that asks Zitadel for the Site's
-		// organization, and could have taken it out. Zitadel then names no
-		// organization here, which is refused too.
+		// organization, and could have changed it. When no scope asks for
+		// the person's organization, Zitadel names none, which is refused too.
 		clearSession(w, r)
 		return "", ErrOtherOrganization
 	}
