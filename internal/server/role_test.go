@@ -24,7 +24,10 @@ import (
 )
 
 // anasRole is Ana's role assignment on edity-sandbox.
-var anasRole = oidctest.Authorization{UserID: ana.Subject, ProjectID: oidctest.ProjectID, Roles: []string{"site:edity-sandbox"}}
+var anasRole = oidctest.Authorization{
+	UserID: ana.Subject, UserOrganizationID: sandboxOrg, OrganizationID: sandboxOrg,
+	ProjectID: oidctest.ProjectID, Roles: []string{"site:edity-sandbox"},
+}
 
 // withRole is a browser where Ana logged in, while Zitadel says she holds the
 // Site's role.
@@ -133,13 +136,24 @@ func TestAPublishEndsTheSessionUnlessAnActiveAuthorizationHoldsTheRole(t *testin
 	inAnotherProject.ProjectID = "340000000000000999"
 	someoneElses := anasRole
 	someoneElses.UserID = "9999"
+	ofAnotherOrganization := anasRole
+	ofAnotherOrganization.UserOrganizationID = fisioindoorOrg
+	ofNoOrganization := anasRole
+	ofNoOrganization.UserOrganizationID = ""
+	anotherSitesRole, aLongerRole, noRoles := anasRole, anasRole, anasRole
+	anotherSitesRole.Roles = []string{"site:fisioindoor"}
+	aLongerRole.Roles = []string{"site:edity-sandbox-2"}
+	noRoles.Roles = nil
 	for name, authorization := range map[string]oidctest.Authorization{
 		"deactivated":         deactivated,
-		"another Site's role": {UserID: ana.Subject, ProjectID: oidctest.ProjectID, Roles: []string{"site:fisioindoor"}},
-		"a longer role":       {UserID: ana.Subject, ProjectID: oidctest.ProjectID, Roles: []string{"site:edity-sandbox-2"}},
-		"no roles":            {UserID: ana.Subject, ProjectID: oidctest.ProjectID},
+		"another Site's role": anotherSitesRole,
+		"a longer role":       aLongerRole,
+		"no roles":            noRoles,
 		"in another project":  inAnotherProject,
 		"someone else's":      someoneElses,
+		// Given by the Site's own organization to someone of another.
+		"someone's of another organization": ofAnotherOrganization,
+		"someone's of no organization":      ofNoOrganization,
 	} {
 		for _, ignoreFilters := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, ignoring filters %v", name, ignoreFilters), func(t *testing.T) {

@@ -22,7 +22,7 @@ Run the checks CI runs, the Go, OpenAPI and workflow linters and the tests, with
 mise run ci
 ```
 
-`mise run dev` starts the server on `localhost:8080` with the `dev` secrets of the `edity` Infisical project, which it reads as your own Infisical user: log in once with `infisical login`. It serves the Sites in [`sites.dev.json`](sites.dev.json), where `edity-sandbox` answers on `localhost`. It listens on loopback only. Until those secrets hold Zitadel's values, the placeholders in `mise.toml` let it start, and `/_edity/login` answers 503. Until they hold `EDITY_ZITADEL_PROJECT_ID` and `EDITY_ZITADEL_SERVICE_KEY` as well, every Publish answers 503. Until they hold an `EDITY_SESSION_KEY`, the key is a new random one on each run, so sessions end when the server restarts. The rollout status service answers only inside the cluster, so `EDITY_SITE_STATUS_URL` is a placeholder in `mise.toml` too, and the progress of a released Publish answers 503.
+`mise run dev` starts the server on `localhost:8080` with the `dev` secrets of the `edity` Infisical project, which it reads as your own Infisical user: log in once with `infisical login`. It serves the Sites in [`sites.dev.json`](sites.dev.json), where `edity-sandbox` answers on `localhost`. It listens on loopback only. Until those secrets hold Zitadel's values, the placeholders in `mise.toml` let it start, and `/_edity/login` answers 503. Until they hold `EDITY_ZITADEL_PROJECT_ID` and `EDITY_ZITADEL_SERVICE_KEY` as well, every Publish answers 503. The `zitadelOrganizationId` in `sites.dev.json` is a placeholder, so nobody can log in until it is an organization of the Zitadel instance those secrets name. Until they hold an `EDITY_SESSION_KEY`, the key is a new random one on each run, so sessions end when the server restarts. The rollout status service answers only inside the cluster, so `EDITY_SITE_STATUS_URL` is a placeholder in `mise.toml` too, and the progress of a released Publish answers 503.
 
 `mise run check:sandbox` publishes on `RMYPG/edity-sandbox` for real, with the same secrets: it changes a Field, waits for the Release, and puts it back, so it makes two commits on the sandbox's `main` and two Releases. It also checks that a Conflict and a broken Limit commit nothing. It takes as long as two runs of the sandbox's CI, and is not part of `mise run ci`.
 
@@ -62,25 +62,30 @@ The Sites file lists every Site the server works for. A request whose hostname i
       "hostnames": ["sandbox.example.com"],
       "githubRepository": "RMYPG/edity-sandbox",
       "locale": "en",
-      "zitadelRole": "site:edity-sandbox"
+      "zitadelRole": "site:edity-sandbox",
+      "zitadelOrganizationId": "410000000000000001"
     }
   ]
 }
 ```
 
-The server refuses to start on a Sites file it can't read unambiguously: unknown or repeated keys (in any letter case), anything after the JSON document, or a Site field that is missing or malformed. `githubRepository` follows GitHub's naming rules, `locale` is a BCP 47 tag such as `es` or `es-ES`, and `zitadelRole` has no spaces. It names nothing in Kubernetes: the server asks the rollout status service about a Site by its `id`, and holds no Kubernetes credentials. The platform's Site configuration for the server must drop the `kubernetes` key that earlier Sites files had before it runs this version, since the server refuses the key.
+The server refuses to start on a Sites file it can't read unambiguously: unknown or repeated keys (in any letter case), anything after the JSON document, or a Site field that is missing or malformed. `githubRepository` follows GitHub's naming rules, `locale` is a BCP 47 tag such as `es` or `es-ES`, `zitadelRole` has no spaces, and `zitadelOrganizationId`, the ID of the [Zitadel organization](#login) the Site's Clients belong to, is all digits. The server does not ask Zitadel whether that organization exists: with a wrong ID it starts, and nobody can log in to the Site. It names nothing in Kubernetes: the server asks the rollout status service about a Site by its `id`, and holds no Kubernetes credentials. The platform's Site configuration for the server must drop the `kubernetes` key that earlier Sites files had before it runs this version, since the server refuses the key.
+
+Every Site needs its `zitadelOrganizationId` since RMYPG/edity-server#6. Earlier versions refuse the key and this one refuses a file without it, so the platform changes the Site configuration and the image together.
 
 `GET /healthz` answers Kubernetes probes on any hostname. Logs are JSON lines on stdout, one per request.
 
 ## Login
 
-A Client logs in through Zitadel with OIDC's authorization code flow and PKCE. `GET /_edity/login` redirects to Zitadel, and `GET /_edity/api/auth/callback` checks the login and that the person has the Site's role (`zitadelRole` in the Sites file). The server reads their name, locale and roles from Zitadel's userinfo endpoint. Someone without the role, or to whom Zitadel gives no name, which every Publish records, gets 403 and no session. Every login asks the person to authenticate at Zitadel again, however recently they did (`prompt=login`).
+A Client logs in through Zitadel with OIDC's authorization code flow and PKCE. `GET /_edity/login` redirects to Zitadel, and `GET /_edity/api/auth/callback` checks the login and that the person belongs to the Site's organization (`zitadelOrganizationId` in the Sites file) and has its role (`zitadelRole`). The server reads their name, locale, organization and roles from Zitadel's userinfo endpoint. Someone of another organization or without the role, or to whom Zitadel gives no name, which every Publish records, gets 403 and no session. Every login asks the person to authenticate at Zitadel again, however recently they did (`prompt=login`).
 
-Zitadel needs, in the Edity project:
+The login asks Zitadel for the Site's organization, with the scope `urn:zitadel:iam:org:id:<id>`, so Zitadel admits only its people, under its own login settings. That scope travels in a URL the browser can change, so the server checks the organization itself as well: `urn:zitadel:iam:user:resourceowner:id` in userinfo has to be the Site's. Zitadel leaves that claim out unless the login's scopes ask for it, as this one does, so a login whose scope was taken out is refused too. Whatever scope asked for it, its value is the person's own organization. The organization under each role in userinfo is the one that gave the role, which need not be the person's, so it counts for nothing.
 
-- a role per Site, `site:<id>`, granted to the Site's Clients, and
-- a web application with the PKCE authentication method, so with no client secret, whose redirect URIs list `https://<hostname>/_edity/api/auth/callback` for each hostname of each Site.
-- a read-only service user with a JWT-profile key, whose JSON file is `EDITY_ZITADEL_SERVICE_KEY`. It needs the permission `user.grant.read` on the project, such as through the `PROJECT_OWNER_VIEWER` role.
+Zitadel needs, as [ADR 0018](https://github.com/RMYPG/zitadel-reconciler/blob/main/docs/adr/0018-each-customers-people-live-in-an-organization-of-their-own.md) of the platform's Zitadel automation lays it out, an organization per customer, which holds the Clients of its Sites and has a project grant of the Edity project with only their roles. In the Edity project it needs:
+
+- a role per Site, `site:<id>`, given to the Site's Clients in their own organization, never on the project directly,
+- a web application with the PKCE authentication method, so with no client secret, whose redirect URIs list `https://<hostname>/_edity/api/auth/callback` for each hostname of each Site, and
+- a read-only service user with a JWT-profile key, whose JSON file is `EDITY_ZITADEL_SERVICE_KEY`. It needs the permission `user.grant.read` on each of those project grants, through the role `PROJECT_GRANT_OWNER_VIEWER` on it, and nothing else.
 
 A session is the `edity_session` cookie, `HttpOnly` and `SameSite=Strict` on `/_edity/api`, for 30 days, encrypted and authenticated with `EDITY_SESSION_KEY`. The `edity=1` marker lives as long and tells the page's inline check to load the Editor. The server stores no session, so:
 
@@ -97,9 +102,9 @@ A Publish reads the page's content (`src/content/<page>.json`), its generated Fi
 
 When every Change is already published, as when a Client publishes again a Draft whose answer they missed, the Publish commits nothing and answers with the page's last Publish, the newest of the App's commits on `main` that changed the page's content, so that the Editor follows its progress. When the App made none, the Changes are answered as though none were already published.
 
-A session lasts longer than a role may, so each Publish, once it is validated and before it takes from the rate limit, asks Zitadel whether the session's Client still holds the Site's role: `ListAuthorizations` on the authorization service, filtered on the person, the Edity project and the exact role key. It asks as the service user, with a JSON Web Token signed with its key, and keeps the access token until a minute before it expires, or until Zitadel refuses it. It remembers no answer, and only a Publish asks: `GET /_edity/api/session` answers from the session alone. Only an active assignment of that role, to that person, on that project counts:
+A session lasts longer than a role may, so each Publish, once it is validated and before it takes from the rate limit, asks Zitadel whether the session's Client still holds the Site's role: `ListAuthorizations` on the authorization service, filtered on the person, the Edity project and the exact role key. It asks as the service user, with a JSON Web Token signed with its key, and keeps the access token until a minute before it expires, or until Zitadel refuses it. It remembers no answer, and only a Publish asks: `GET /_edity/api/session` answers from the session alone. Only an active assignment of that role, to that person, as someone of the Site's organization, on that project counts:
 
-- With the role gone, the Publish ends the session, clears both cookies and answers 401. The Editor sends the Client to log in, where the login refuses them.
+- With the role gone, or when Zitadel shows it held by a person of another organization, the Publish ends the session, clears both cookies and answers 401. The Editor sends the Client to log in, where the login refuses them.
 - If Zitadel can't answer within 5 seconds, or does not answer as it should, the Publish commits nothing and answers 503, and the session stays: a Publish depends on Zitadel being up. That includes a service user without `user.grant.read`: Zitadel then leaves the assignments out of its list but still counts them, which the server takes for no answer, so that a missing permission can't look like every Client's role being gone.
 - A role removed only just now can still pass. Zitadel lists assignments from a view that trails its writes, and `ListAuthorizations` does not wait for that view to catch up, so the check starts refusing once the view shows the removal. Zitadel catches up in the background at least every 60 seconds by default (`Projections.RequeueEvery`).
 

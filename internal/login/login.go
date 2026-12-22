@@ -39,6 +39,10 @@ const (
 	// roleScope, followed by a role's key, asks Zitadel to assert that role
 	// (urn:zitadel:iam:org:project:roles), however the project is set up.
 	roleScope = "urn:zitadel:iam:org:project:role:"
+	// organizationScope, followed by an organization's ID, has Zitadel admit
+	// only its people, under its own login settings. It also has userinfo name
+	// the organization of whoever logged in.
+	organizationScope = "urn:zitadel:iam:org:id:"
 	// maxReturn bounds the path a login comes back to, which the attempt's
 	// cookie carries and a browser drops over 4 kilobytes.
 	maxReturn = 1024
@@ -92,6 +96,10 @@ var ErrNotALogin = errors.New("not the end of a login this browser started")
 // ErrNoRole is a login by someone who does not have the Site's role, so is
 // not one of its Clients (A1).
 var ErrNoRole = errors.New("the person who logged in does not have the Site's role")
+
+// ErrOtherOrganization is a login by someone of another organization than the
+// Site's, who is not one of its Clients even with its role.
+var ErrOtherOrganization = errors.New("the person who logged in is not of the Site's organization")
 
 // ErrNoName is a login by someone Zitadel gives no name, which every Publish
 // records in its commit.
@@ -216,7 +224,9 @@ func (z *Zitadel) config(provider *oidc.Provider, r *http.Request, s site.Site) 
 		ClientID:    z.clientID,
 		Endpoint:    endpoint,
 		RedirectURL: callbackURL(r),
-		Scopes:      []string{oidc.ScopeOpenID, oidc.ScopeProfile, roleScope + s.ZitadelRole},
+		Scopes: []string{
+			oidc.ScopeOpenID, oidc.ScopeProfile, roleScope + s.ZitadelRole, organizationScope + s.ZitadelOrganizationID,
+		},
 	}
 }
 
@@ -271,8 +281,9 @@ type session struct {
 }
 
 // Finish ends a login on s: it sets the session's cookies, and returns the
-// path to send the browser back to. Its errors are ErrNotALogin, ErrNoRole,
-// ErrNoName, or any other when Zitadel could not be reached.
+// path to send the browser back to. Its errors are ErrNotALogin,
+// ErrOtherOrganization, ErrNoRole, ErrNoName, or any other when Zitadel could
+// not be reached.
 func (z *Zitadel) Finish(w http.ResponseWriter, r *http.Request, s site.Site) (string, error) {
 	a, ok := z.readAttempt(r, s)
 	if !ok {
@@ -296,6 +307,13 @@ func (z *Zitadel) Finish(w http.ResponseWriter, r *http.Request, s site.Site) (s
 	who, err := z.identify(r, s, a, q.Get("code"))
 	if err != nil {
 		return "", err
+	}
+	if who.OrganizationID != s.ZitadelOrganizationID {
+		// The browser carried the scope that asks Zitadel for the Site's
+		// organization, and could have changed it. When no scope asks for
+		// the person's organization, Zitadel names none, which is refused too.
+		clearSession(w, r)
+		return "", ErrOtherOrganization
 	}
 	if len(who.Roles[s.ZitadelRole]) == 0 {
 		// Whoever logged in here before them, or they themselves before the
@@ -332,10 +350,15 @@ func (z *Zitadel) readAttempt(r *http.Request, s site.Site) (attempt, bool) {
 
 // A person is who logged in, as Zitadel asserts them.
 type person struct {
-	Subject string                       `json:"sub"`
-	Name    string                       `json:"name"`
-	Locale  string                       `json:"locale"`
-	Roles   map[string]map[string]string `json:"urn:zitadel:iam:org:project:roles"`
+	Subject string `json:"sub"`
+	Name    string `json:"name"`
+	Locale  string `json:"locale"`
+	// OrganizationID is the organization the person belongs to. It is not
+	// urn:zitadel:iam:org:id, which repeats the one the login asked for.
+	OrganizationID string `json:"urn:zitadel:iam:user:resourceowner:id"`
+	// Roles holds, under each role's key, the organizations that gave it,
+	// which need not be the person's.
+	Roles map[string]map[string]string `json:"urn:zitadel:iam:org:project:roles"`
 }
 
 // identify exchanges the callback's code and returns who logged in. It reads

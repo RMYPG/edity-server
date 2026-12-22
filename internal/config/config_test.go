@@ -23,7 +23,8 @@ const sandbox = `{
       "hostnames": ["sandbox.example.com"],
       "githubRepository": "RMYPG/edity-sandbox",
       "locale": "en",
-      "zitadelRole": "site:edity-sandbox"
+      "zitadelRole": "site:edity-sandbox",
+      "zitadelOrganizationId": "410000000000000001"
     }
   ]
 }`
