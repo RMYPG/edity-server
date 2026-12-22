@@ -117,8 +117,9 @@ paths:
       tags: [Login]
       summary: Finish logging in
       description: |
-        Where Zitadel sends the browser back after a login. When the Client has
-        the Site's role (`zitadelRole` in the Sites file), it sets the session
+        Where Zitadel sends the browser back after a login. When the Client
+        belongs to the Site's organization (`zitadelOrganizationId` in the
+        Sites file) and has its role (`zitadelRole`), it sets the session
         cookie and the `edity=1` marker and goes back to the path the login
         was asked to `return` to (A1). The browser navigates here; the Editor
         does not fetch it.
@@ -174,9 +175,10 @@ paths:
                 $ref: '#/components/schemas/Message'
         '403':
           description: |
-            The person who logged in does not have the Site's role, so is not
-            one of its Clients, or Zitadel gives them no name, which every
-            Publish records. No session, and any session the browser had is
+            The person who logged in does not belong to the Site's
+            organization or does not have its role, so is not one of its
+            Clients, or Zitadel gives them no name, which every Publish
+            records. No session, and any session the browser had is
             cleared (A1).
           content:
             text/plain:
@@ -333,13 +335,15 @@ paths:
         '401':
           description: |
             No session, or an expired one, or the session's Client no longer
-            holds the Site's role in Zitadel, which ends the session. Nothing
+            holds the Site's role in Zitadel as someone of its organization,
+            which ends the session. Nothing
             was committed. The Client logs in again (A3), where a login
             without the role is refused.
           headers:
             Set-Cookie:
               description: |
-                Sent only when the role is gone: clears the session cookie
+                Sent only when the Client no longer holds the role as
+                someone of the Site's organization: clears the session cookie
                 `edity_session` and the marker `edity`, with one `Set-Cookie`
                 header for each.
               schema:

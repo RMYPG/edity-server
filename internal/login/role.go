@@ -54,7 +54,8 @@ type ServiceUser struct {
 	Key   *rsa.PrivateKey
 }
 
-// HoldsRole asks Zitadel whether c still holds s's role in the Edity project.
+// HoldsRole asks Zitadel whether c still holds s's role in the Edity project,
+// as someone of s's organization.
 // It remembers no answer, so a role taken away counts from the next Publish
 // after Zitadel's list shows it: the list is a view of Zitadel's that trails
 // its writes, and ListAuthorizations does not wait for it to catch up. Its
@@ -82,7 +83,7 @@ func (z *Zitadel) HoldsRole(ctx context.Context, s site.Site, c publish.Client) 
 		return false, err
 	}
 	held := slices.ContainsFunc(list.Authorizations, func(a authorization) bool {
-		return a.grants(z.projectID, c.ID, s.ZitadelRole)
+		return a.grants(z.projectID, c.ID, s)
 	})
 	if !held && list.hides() {
 		// Told apart from a role that is gone, or a service user without the
@@ -118,6 +119,9 @@ type authorization struct {
 	} `json:"project"`
 	User struct {
 		ID string `json:"id"`
+		// OrganizationID is the organization the user belongs to, which need
+		// not be the one that gave the role.
+		OrganizationID string `json:"organizationId"`
 	} `json:"user"`
 	Roles []assignedRole `json:"roles"`
 }
@@ -126,12 +130,13 @@ type assignedRole struct {
 	Key string `json:"key"`
 }
 
-// grants tells whether the assignment gives userID role on the project. The
-// answer is read whole, not trusted to be what was asked: only an active
-// assignment counts, and Zitadel lists deactivated ones too.
-func (a authorization) grants(projectID, userID, role string) bool {
+// grants tells whether the assignment gives userID, of s's organization, s's
+// role on the project. The answer is read whole, not trusted to be what was
+// asked: only an active assignment counts, and Zitadel lists deactivated ones
+// too.
+func (a authorization) grants(projectID, userID string, s site.Site) bool {
 	return a.State == "STATE_ACTIVE" && a.Project.ID == projectID && a.User.ID == userID &&
-		slices.Contains(a.Roles, assignedRole{Key: role})
+		a.User.OrganizationID == s.ZitadelOrganizationID && slices.Contains(a.Roles, assignedRole{Key: s.ZitadelRole})
 }
 
 // authorizations lists the assignments of userID's role on the project.

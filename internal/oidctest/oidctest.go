@@ -1,8 +1,8 @@
 // Package oidctest is a fake Zitadel for the tests of logging in: an OIDC
 // provider with discovery, the authorization code flow with PKCE, signed ID
 // tokens and a userinfo endpoint. It holds a login to what Zitadel documents:
-// the ID token carries no profile or roles, and userinfo asserts a role only
-// when its scope was asked for.
+// the ID token carries no profile or roles, and userinfo asserts a role, or
+// names the person's organization, only when its scope was asked for.
 //
 // It also has a service user that signs in with a JWT-profile key, and the
 // role assignments that user can list through the authorization service
@@ -35,6 +35,9 @@ import (
 const (
 	rolesClaim      = "urn:zitadel:iam:org:project:roles"
 	roleScope       = "urn:zitadel:iam:org:project:role:"
+	orgScope        = "urn:zitadel:iam:org:id:"
+	orgClaim        = "urn:zitadel:iam:org:id"
+	ownOrgClaim     = "urn:zitadel:iam:user:resourceowner:id"
 	jwtProfileGrant = "urn:ietf:params:oauth:grant-type:jwt-bearer"
 	apiScope        = "urn:zitadel:iam:org:project:id:zitadel:aud"
 )
@@ -56,15 +59,23 @@ type Person struct {
 	// Locale is left out of userinfo when it is empty, as Zitadel does for a
 	// user with no preferred language.
 	Locale string
+	// OrganizationID is the organization the Person belongs to.
+	OrganizationID string
 	// Roles are the keys of the project's roles the Person has.
 	Roles []string
+	// RolesFrom is the organization that gave the Roles.
+	RolesFrom string
 }
 
 // An Authorization is a role assignment: the roles a user has on a project.
 type Authorization struct {
-	UserID    string
-	ProjectID string
-	Roles     []string
+	UserID string
+	// UserOrganizationID is the organization the user belongs to, and
+	// OrganizationID the one that gave the roles.
+	UserOrganizationID string
+	OrganizationID     string
+	ProjectID          string
+	Roles              []string
 	// Inactive is an authorization that was deactivated. It stays, and
 	// Zitadel lists it, but it grants nothing.
 	Inactive bool
@@ -221,19 +232,34 @@ func (p *Provider) ListRequests() []string {
 }
 
 // LogIn is person logging in at authorize, the URL a login redirected to. It
-// fails t unless authorize asks for the authorization code flow with PKCE,
-// and returns the URL Zitadel sends the browser back to.
+// fails t unless authorize asks for the authorization code flow with PKCE, or
+// if it asks for another organization than person's, whom Zitadel then keeps
+// at its login. It returns the URL Zitadel sends the browser back to.
 func (p *Provider) LogIn(t testing.TB, authorize string, person Person) string {
 	t.Helper()
 	q := p.authorization(t, authorize)
+	scopes := strings.Fields(q.Get("scope"))
+	if org, ok := askedOrganization(scopes); ok && org != person.OrganizationID {
+		t.Fatalf("Zitadel admits only people of organization %s, not %s of %s", org, person.Name, person.OrganizationID)
+	}
 	code := rand.Text()
 	p.mu.Lock()
 	p.codes[code] = grant{
 		person: person, nonce: q.Get("nonce"), challenge: q.Get("code_challenge"),
-		redirectURI: q.Get("redirect_uri"), scopes: strings.Fields(q.Get("scope")),
+		redirectURI: q.Get("redirect_uri"), scopes: scopes,
 	}
 	p.mu.Unlock()
 	return back(t, q, url.Values{"code": {code}})
+}
+
+// askedOrganization is the organization that scopes ask for, if they do.
+func askedOrganization(scopes []string) (string, bool) {
+	for _, scope := range scopes {
+		if org, ok := strings.CutPrefix(scope, orgScope); ok {
+			return org, true
+		}
+	}
+	return "", false
 }
 
 // Cancel is someone cancelling the login at authorize. It returns the URL
@@ -388,10 +414,16 @@ func (p *Provider) userInfo(w http.ResponseWriter, r *http.Request) {
 			claims["locale"] = g.person.Locale
 		}
 	}
+	// As Zitadel v4.19.2 does (internal/api/oidc/userinfo.go): the scope of an
+	// organization is repeated, and adds the person's own.
+	if org, ok := askedOrganization(g.scopes); ok {
+		claims[orgClaim] = org
+		claims[ownOrgClaim] = g.person.OrganizationID
+	}
 	roles := map[string]map[string]string{}
 	for _, role := range g.person.Roles {
 		if slices.Contains(g.scopes, roleScope+role) {
-			roles[role] = map[string]string{"190000000000000001": "edity.zitadel.example.com"}
+			roles[role] = map[string]string{g.person.RolesFrom: "edity.zitadel.example.com"}
 		}
 	}
 	if len(roles) > 0 {
@@ -612,8 +644,8 @@ func wireAuthorization(a Authorization) map[string]any {
 	return map[string]any{
 		"id":           rand.Text(),
 		"project":      map[string]string{"id": a.ProjectID, "name": "Edity", "organizationId": "190000000000000001"},
-		"organization": map[string]string{"id": "190000000000000001", "name": "RMYPG"},
-		"user":         map[string]string{"id": a.UserID, "displayName": "Someone", "organizationId": "190000000000000001"},
+		"organization": map[string]string{"id": a.OrganizationID, "name": "A customer"},
+		"user":         map[string]string{"id": a.UserID, "displayName": "Someone", "organizationId": a.UserOrganizationID},
 		"state":        state,
 		"roles":        roles,
 	}

@@ -24,6 +24,9 @@ type Site struct {
 	Repository  Repository `json:"githubRepository"`
 	Locale      string     `json:"locale"`
 	ZitadelRole string     `json:"zitadelRole"`
+	// ZitadelOrganizationID is the Zitadel organization the Site's Clients
+	// belong to. Nobody of another one is a Client, whatever role they hold.
+	ZitadelOrganizationID string `json:"zitadelOrganizationId"`
 }
 
 // Repository is a GitHub repository, written "owner/name" in the Sites file.
@@ -173,6 +176,7 @@ var (
 	// such as es, es-ES or zh-Hant-TW.
 	languageTag = regexp.MustCompile(`^(?i)[a-z]{2,3}(-[a-z]{4})?(-([a-z]{2}|[0-9]{3}))?$`)
 	noSpaces    = regexp.MustCompile(`^\S+$`)
+	digits      = regexp.MustCompile(`^[0-9]+$`)
 )
 
 func (s Site) problems() []string {
@@ -201,6 +205,7 @@ func (s Site) problems() []string {
 	required("githubRepository", s.Repository.Owner)
 	matches("locale", s.Locale, languageTag, "is not a language tag, such as es or es-ES")
 	matches("zitadelRole", s.ZitadelRole, noSpaces, "has spaces")
+	matches("zitadelOrganizationId", s.ZitadelOrganizationID, digits, "is not an organization's ID, which is all digits")
 	return problems
 }
 

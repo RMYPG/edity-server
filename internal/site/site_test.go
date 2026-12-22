@@ -18,7 +18,8 @@ const sandbox = `{
       "hostnames": ["sandbox.example.com", "www.sandbox.example.com"],
       "githubRepository": "RMYPG/edity-sandbox",
       "locale": "en",
-      "zitadelRole": "site:edity-sandbox"
+      "zitadelRole": "site:edity-sandbox",
+      "zitadelOrganizationId": "410000000000000001"
     }
   ]
 }`
@@ -35,6 +36,8 @@ func TestLookupFindsTheSiteForEachOfItsHostnames(t *testing.T) {
 		Repository:  site.Repository{Owner: "RMYPG", Name: "edity-sandbox"},
 		Locale:      "en",
 		ZitadelRole: "site:edity-sandbox",
+
+		ZitadelOrganizationID: "410000000000000001",
 	}
 	for _, host := range []string{"sandbox.example.com", "www.sandbox.example.com"} {
 		got, ok := sites.Lookup(host)
@@ -210,6 +213,9 @@ func TestParseRejectsAnInvalidSitesFile(t *testing.T) {
 		{"blank Zitadel role", withSandbox(t, func(s map[string]any) { s["zitadelRole"] = " " }), `site "edity-sandbox": zitadelRole is required`},
 		{"Zitadel role with a space", withSandbox(t, func(s map[string]any) { s["zitadelRole"] = "site: edity-sandbox" }), `zitadelRole: "site: edity-sandbox" has spaces`},
 		{"no Zitadel role", withSandbox(t, func(s map[string]any) { delete(s, "zitadelRole") }), `site "edity-sandbox": zitadelRole is required`},
+		{"no Zitadel organization", withSandbox(t, func(s map[string]any) { delete(s, "zitadelOrganizationId") }), `site "edity-sandbox": zitadelOrganizationId is required`},
+		{"Zitadel organization that is a name", withSandbox(t, func(s map[string]any) { s["zitadelOrganizationId"] = "Edity sandbox" }), `site "edity-sandbox": zitadelOrganizationId: "Edity sandbox" is not an organization's ID`},
+		{"Zitadel organization with a scope after it", withSandbox(t, func(s map[string]any) { s["zitadelOrganizationId"] = "41 openid" }), `zitadelOrganizationId: "41 openid" is not an organization's ID`},
 		{"two Sites with one id", withSandboxTwice(t, func(other map[string]any) { other["hostnames"] = []string{"other.example.com"} }), `two Sites have the id "edity-sandbox"`},
 		{"two Sites with one hostname", withSandboxTwice(t, func(other map[string]any) {
 			other["id"] = "other"

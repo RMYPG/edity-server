@@ -43,7 +43,7 @@ func (h *loginHandler) finish(w http.ResponseWriter, r *http.Request) {
 	s, _ := site.FromContext(r.Context())
 	to, err := h.login.Finish(w, r, s)
 	switch {
-	case errors.Is(err, login.ErrNoRole):
+	case errors.Is(err, login.ErrNoRole), errors.Is(err, login.ErrOtherOrganization):
 		h.refused(r, s, err)
 		http.Error(w, "The person who logged in is not one of the Site's Clients.", http.StatusForbidden)
 	case errors.Is(err, login.ErrNoName):

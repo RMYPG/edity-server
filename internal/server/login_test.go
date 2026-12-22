@@ -9,6 +9,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -26,8 +27,24 @@ const clientID = "337@edity"
 
 var sessionKey = []byte("0123456789abcdef0123456789abcdef")
 
+// The organizations of twoSites' Sites.
+const (
+	sandboxOrg     = "410000000000000001"
+	fisioindoorOrg = "410000000000000002"
+)
+
 // ana is a Client of edity-sandbox.
-var ana = oidctest.Person{Subject: "2200", Name: "Ana García", Locale: "es", Roles: []string{"site:edity-sandbox"}}
+var ana = oidctest.Person{
+	Subject: "2200", Name: "Ana García", Locale: "es",
+	OrganizationID: sandboxOrg, Roles: []string{"site:edity-sandbox"}, RolesFrom: sandboxOrg,
+}
+
+// outsider belongs to fisioindoor's organization, and was given
+// edity-sandbox's role by its own.
+var outsider = oidctest.Person{
+	Subject: "3300", Name: "Luis Pérez", Locale: "es",
+	OrganizationID: fisioindoorOrg, Roles: []string{"site:edity-sandbox"}, RolesFrom: sandboxOrg,
+}
 
 // loginTest is a server of the two Sites, whose Clients log in at a fake
 // Zitadel.
@@ -224,7 +241,7 @@ func noSession(t *testing.T, rec *httptest.ResponseRecorder) {
 func TestALoginWithoutTheSitesRoleGetsNoSession(t *testing.T) {
 	allRoles := func(claims map[string]any) {
 		claims["urn:zitadel:iam:org:project:roles"] = map[string]map[string]string{
-			"site:fisioindoor": {"190000000000000001": "edity.zitadel.example.com"},
+			"site:fisioindoor": {fisioindoorOrg: "edity.zitadel.example.com"},
 		}
 	}
 	for name, c := range map[string]struct {
@@ -252,6 +269,76 @@ func TestALoginWithoutTheSitesRoleGetsNoSession(t *testing.T) {
 			if rec := b.session(); rec.Code != http.StatusUnauthorized {
 				t.Errorf("GET session: status = %d, want 401: %s", rec.Code, rec.Body)
 			}
+		})
+	}
+}
+
+func TestALoginAsksForItsOwnSitesOrganization(t *testing.T) {
+	lt := newLoginTest(t)
+	for host, want := range map[string]string{
+		"sandbox.example.com": sandboxOrg, "www.sandbox.example.com": sandboxOrg, "fisioindoor.example.com": fisioindoorOrg,
+	} {
+		u, err := url.Parse(lt.browser(host).started())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var asked []string
+		for scope := range strings.FieldsSeq(u.Query().Get("scope")) {
+			if org, ok := strings.CutPrefix(scope, "urn:zitadel:iam:org:id:"); ok {
+				asked = append(asked, org)
+			}
+		}
+		if !slices.Equal(asked, []string{want}) {
+			t.Errorf("%s asks for the organizations %v, want only %s", host, asked, want)
+		}
+	}
+}
+
+// askingFor is authorize as a browser can change it: asking for the
+// organization org, or for none when org is empty.
+func askingFor(t *testing.T, authorize, org string) string {
+	t.Helper()
+	u, err := url.Parse(authorize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scopes := slices.DeleteFunc(strings.Fields(u.Query().Get("scope")), func(scope string) bool {
+		return strings.HasPrefix(scope, "urn:zitadel:iam:org:id:")
+	})
+	if org != "" {
+		scopes = append(scopes, "urn:zitadel:iam:org:id:"+org)
+	}
+	return withQuery(t, authorize, "scope", strings.Join(scopes, " "))
+}
+
+func TestALoginBySomeoneOfAnotherOrganizationGetsNoSession(t *testing.T) {
+	for name, c := range map[string]struct {
+		person oidctest.Person
+		org    string
+		edit   func(map[string]any)
+	}{
+		"asking for no organization": {person: outsider},
+		"asking for their own":       {person: outsider, org: fisioindoorOrg},
+		// Zitadel then leaves out the person's organization, so the server
+		// can't tell whose Client this is.
+		"of the Site's organization, asking for none": {person: ana},
+		"with the Site's organization only as the one asked for": {person: ana, org: sandboxOrg, edit: func(claims map[string]any) {
+			claims["urn:zitadel:iam:user:resourceowner:id"] = fisioindoorOrg
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lt := newLoginTest(t)
+			b := lt.browser("sandbox.example.com")
+			b.logIn(ana, "/_edity/login")
+			lt.zitadel.EditUserInfo = c.edit
+
+			rec := b.get(lt.zitadel.LogIn(t, askingFor(t, b.started(), c.org), c.person))
+
+			if rec.Code != http.StatusForbidden {
+				t.Errorf("status = %d, want %d: %s", rec.Code, http.StatusForbidden, rec.Body)
+			}
+			noSession(t, rec)
+			sessionEnded(t, b, rec)
 		})
 	}
 }
