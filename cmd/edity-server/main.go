@@ -49,11 +49,12 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	tracker := progress.New(repository, publisher.BotLogin, rollouts, reporter)
 	zitadel, err := login.New(login.Options{
 		Issuer: cfg.Zitadel.Issuer, ClientID: cfg.Zitadel.ClientID, Key: cfg.SessionKey, ProjectID: cfg.Zitadel.ProjectID,
-		ServiceUser: login.ServiceUser{ID: cfg.Zitadel.ServiceUser.ID, KeyID: cfg.Zitadel.ServiceUser.KeyID, Key: cfg.Zitadel.ServiceUser.PrivateKey},
+		ServiceUser: cfg.Zitadel.ServiceUser,
 	})
 	if err != nil {
 		return err
 	}
+	warnWithoutServiceKey(logger, cfg.Zitadel.ServiceUser)
 	services := server.Services{
 		Sessions:  zitadel,
 		Login:     zitadel,
@@ -92,6 +93,15 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		return err
 	}
 	return nil
+}
+
+// warnWithoutServiceKey says at once that no Publish can go through yet,
+// which each Publish would otherwise be the first to tell. It stops nothing:
+// the key's file can come after the server, and logins don't need it.
+func warnWithoutServiceKey(logger *slog.Logger, serviceUser func() (login.ServiceUser, error)) {
+	if _, err := serviceUser(); err != nil {
+		logger.Warn("no usable key of Zitadel's service user yet: every Publish answers 503 until there is one", "error", err.Error())
+	}
 }
 
 // httpServer bounds how long a client may take to send a request, and how
