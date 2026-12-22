@@ -132,6 +132,8 @@ type Provider struct {
 	issued         int
 	lists          []string
 	hanging        int
+	serviceKeyID   string
+	serviceKey     *rsa.PrivateKey
 }
 
 // A grant is a login that went through: first its code, then its access
@@ -151,7 +153,16 @@ var (
 	serviceKey = sync.OnceValue(newKey)
 )
 
-// ServiceKey is the private key of every fake Zitadel's service user.
+// SetServiceKey makes key, named id, the only key of the service user that
+// Zitadel accepts, as once the keys before it expired.
+func (p *Provider) SetServiceKey(id string, key *rsa.PrivateKey) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.serviceKeyID, p.serviceKey = id, key
+}
+
+// ServiceKey is the private key of every fake Zitadel's service user, until
+// SetServiceKey.
 func ServiceKey() *rsa.PrivateKey { return serviceKey() }
 
 func newKey() *rsa.PrivateKey {
@@ -168,6 +179,7 @@ func New(t testing.TB, clientID string) *Provider {
 	t.Helper()
 	p := &Provider{
 		clientID: clientID, key: signingKey(),
+		serviceKeyID: ServiceKeyID, serviceKey: serviceKey(),
 		codes: map[string]grant{}, tokens: map[string]grant{}, access: map[string]time.Time{},
 	}
 	mux := http.NewServeMux()
@@ -485,7 +497,10 @@ func (p *Provider) checkAssertion(assertion string) error {
 	if err := decodeSegment(parts[0], &header); err != nil {
 		return err
 	}
-	if header.Alg != "RS256" || header.Kid != ServiceKeyID {
+	p.mu.Lock()
+	keyID, key := p.serviceKeyID, p.serviceKey
+	p.mu.Unlock()
+	if header.Alg != "RS256" || header.Kid != keyID {
 		return errors.New("not the service user's key")
 	}
 	var claims struct {
@@ -514,7 +529,7 @@ func (p *Provider) checkAssertion(assertion string) error {
 		return errors.New("not a signature")
 	}
 	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
-	if rsa.VerifyPKCS1v15(&serviceKey().PublicKey, crypto.SHA256, digest[:], signature) != nil {
+	if rsa.VerifyPKCS1v15(&key.PublicKey, crypto.SHA256, digest[:], signature) != nil {
 		return errors.New("a bad signature")
 	}
 	return nil

@@ -37,7 +37,7 @@ The tests replay what others answered, recorded once:
 
 ## Configuration
 
-The server reads its environment at startup and refuses to start if a variable is missing or invalid.
+The server reads its environment at startup and refuses to start if a variable is missing or invalid. The one thing it reads later is the file `EDITY_ZITADEL_SERVICE_KEY_FILE` names.
 
 | Variable | Value |
 | --- | --- |
@@ -48,7 +48,8 @@ The server reads its environment at startup and refuses to start if a variable i
 | `EDITY_ZITADEL_ISSUER` | URL of the Zitadel instance Clients log in through, over `https` (or `http` on a loopback hostname), with no trailing slash |
 | `EDITY_ZITADEL_CLIENT_ID` | ID of the server's OIDC client on it |
 | `EDITY_ZITADEL_PROJECT_ID` | ID of the Edity project on it, which holds each Site's role |
-| `EDITY_ZITADEL_SERVICE_KEY` | The JSON key file of the read-only service user that asks Zitadel, at each Publish, whether the Client still holds the Site's role |
+| `EDITY_ZITADEL_SERVICE_KEY_FILE` | Path of the JSON key file of the read-only service user that asks Zitadel, at each Publish, whether the Client still holds the Site's role. [Its key can be replaced while the server runs](#the-service-users-key) |
+| `EDITY_ZITADEL_SERVICE_KEY` | That JSON itself, for local development. It is read once, and ignored when `EDITY_ZITADEL_SERVICE_KEY_FILE` is set |
 | `EDITY_SESSION_KEY` | 32 random bytes in base64, such as `openssl rand -base64 32`, that seal the Clients' sessions |
 | `EDITY_SITE_STATUS_URL` | Address of the platform's [rollout status service](https://github.com/RMYPG/site-status), over `http` or `https`, such as `http://site-status.site-status.svc:8080` in the cluster. It takes no credentials |
 
@@ -75,6 +76,12 @@ Every Site needs its `zitadelOrganizationId` since RMYPG/edity-server#6. Earlier
 
 `GET /healthz` answers Kubernetes probes on any hostname. Logs are JSON lines on stdout, one per request.
 
+### The service user's key
+
+The platform's [`service-users` job](https://github.com/RMYPG/zitadel-reconciler/blob/main/docs/adr/0021-role-checking-service-users-are-declared-and-get-short-lived-keys.md) hands out keys that last 24 hours, as `key.json` in a Kubernetes Secret. The server reads the file again before each token exchange, so it uses a new key without a restart, from the first exchange after the kubelet updates the file. Mount the Secret as a directory: the kubelet never updates a file mounted with `subPath`.
+
+While the file is missing, empty or malformed, or Zitadel refuses its key, the server starts and runs, logins go on, and a Publish that needs a new access token commits nothing and answers 503. The log says why: `no usable key of Zitadel's service user yet` at startup, and `role check failed` at each such Publish, with the file or the key's ID and never the key. It recovers by itself at the first Publish after a good key arrives. A Publish that finds an access token still good, which Zitadel gives for 12 hours by default, does not need the key.
+
 ## Login
 
 A Client logs in through Zitadel with OIDC's authorization code flow and PKCE. `GET /_edity/login` redirects to Zitadel, and `GET /_edity/api/auth/callback` checks the login and that the person belongs to the Site's organization (`zitadelOrganizationId` in the Sites file) and has its role (`zitadelRole`). The server reads their name, locale, organization and roles from Zitadel's userinfo endpoint. Someone of another organization or without the role, or to whom Zitadel gives no name, which every Publish records, gets 403 and no session. Every login asks the person to authenticate at Zitadel again, however recently they did (`prompt=login`).
@@ -85,7 +92,7 @@ Zitadel needs, as [ADR 0018](https://github.com/RMYPG/zitadel-reconciler/blob/ma
 
 - a role per Site, `site:<id>`, given to the Site's Clients in their own organization, never on the project directly,
 - a web application with the PKCE authentication method, so with no client secret, whose redirect URIs list `https://<hostname>/_edity/api/auth/callback` for each hostname of each Site, and
-- a read-only service user with a JWT-profile key, whose JSON file is `EDITY_ZITADEL_SERVICE_KEY`. It needs the permission `user.grant.read` on each of those project grants, through the role `PROJECT_GRANT_OWNER_VIEWER` on it, and nothing else.
+- a read-only service user with a JWT-profile key, whose JSON file `EDITY_ZITADEL_SERVICE_KEY_FILE` names. It needs the permission `user.grant.read` on each of those project grants, through the role `PROJECT_GRANT_OWNER_VIEWER` on it, and nothing else.
 
 A session is the `edity_session` cookie, `HttpOnly` and `SameSite=Strict` on `/_edity/api`, for 30 days, encrypted and authenticated with `EDITY_SESSION_KEY`. The `edity=1` marker lives as long and tells the page's inline check to load the Editor. The server stores no session, so:
 

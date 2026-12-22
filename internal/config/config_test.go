@@ -83,12 +83,88 @@ func TestLoadReadsTheProjectAndTheServiceUsersKey(t *testing.T) {
 	if cfg.Zitadel.ProjectID != "340000000000000001" {
 		t.Errorf("Zitadel.ProjectID = %q, want 340000000000000001", cfg.Zitadel.ProjectID)
 	}
-	user := cfg.Zitadel.ServiceUser
+	user, err := cfg.Zitadel.ServiceUser()
+	if err != nil {
+		t.Fatalf("Zitadel.ServiceUser: %v", err)
+	}
 	if user.ID != "350000000000000002" || user.KeyID != "360000000000000003" {
 		t.Errorf("Zitadel.ServiceUser = %q with the key %q, want 350000000000000002 with the key 360000000000000003", user.ID, user.KeyID)
 	}
-	if !key.Equal(user.PrivateKey) {
-		t.Error("Zitadel.ServiceUser.PrivateKey is not the key in EDITY_ZITADEL_SERVICE_KEY")
+	if !key.Equal(user.Key) {
+		t.Error("Zitadel.ServiceUser's key is not the key in EDITY_ZITADEL_SERVICE_KEY")
+	}
+}
+
+// withKeyFile is a valid environment whose service user's key is in the file
+// at path. The key in the variable is not a key, and must not be read.
+func withKeyFile(t *testing.T, path string) map[string]string {
+	t.Helper()
+	env := validEnv(t)
+	env["EDITY_ZITADEL_SERVICE_KEY"] = "not a key"
+	env["EDITY_ZITADEL_SERVICE_KEY_FILE"] = path
+	return env
+}
+
+func TestTheServiceUsersKeyFileIsReadAgainEachTime(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "key.json")
+	cfg, err := config.Load(getenv(withKeyFile(t, path)))
+	if err != nil {
+		t.Fatalf("Load, before the file is there: %v", err)
+	}
+	if _, err := cfg.Zitadel.ServiceUser(); err == nil {
+		t.Error("Zitadel.ServiceUser returned a key before the file is there")
+	}
+
+	for _, id := range []string{"360000000000000003", "360000000000000004"} {
+		key := newKey(t)
+		file := jsonKey(map[string]string{
+			"type": "serviceaccount", "keyId": id, "userId": "edity-role-reader", "key": pkcs8(t, key), "expirationDate": "2026-12-23T07:00:00Z",
+		})
+		if err := os.WriteFile(path, []byte(file), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		user, err := cfg.Zitadel.ServiceUser()
+		if err != nil {
+			t.Fatalf("Zitadel.ServiceUser: %v", err)
+		}
+		if user.ID != "edity-role-reader" || user.KeyID != id || !key.Equal(user.Key) {
+			t.Errorf("Zitadel.ServiceUser = %q with the key %q, want edity-role-reader with the file's key %s", user.ID, user.KeyID, id)
+		}
+	}
+}
+
+func TestABadServiceKeyFileIsNamedAndNeverQuoted(t *testing.T) {
+	const secret = "c2VjcmV0LWtleS1ieXRlcw=="
+	for name, c := range map[string]struct{ content, want string }{
+		"empty":                {"", ": empty"},
+		"blank":                {" \n", ": empty"},
+		"cut short":            {`{"userId":"1","keyId":"2","key":"` + secret, ": not a Zitadel service user's JSON key"},
+		"not JSON":             {secret, ": not a Zitadel service user's JSON key"},
+		"an empty object":      {"{}", ": not a Zitadel service user's JSON key"},
+		"an application's key": {jsonKey(map[string]string{"type": "application", "keyId": "1", "appId": "2", "key": secret}), ": not a Zitadel service user's JSON key"},
+		"not a PEM key":        {jsonKey(map[string]string{"userId": "1", "keyId": "2", "key": secret}), ": not a PEM private key"},
+		"too large":            {serviceKey(newKey(t)) + strings.Repeat(" ", 64<<10), ": too large"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := writeFile(t, c.content)
+			cfg, err := config.Load(getenv(withKeyFile(t, path)))
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+
+			_, err = cfg.Zitadel.ServiceUser()
+
+			if err == nil {
+				t.Fatal("Zitadel.ServiceUser accepted it")
+			}
+			if !strings.Contains(err.Error(), path+c.want) {
+				t.Errorf("error = %q, want it to say %q", err, path+c.want)
+			}
+			if strings.Contains(err.Error(), "c2VjcmV0") {
+				t.Errorf("error = %q leaks the private key", err)
+			}
+		})
 	}
 }
 
@@ -163,7 +239,7 @@ func TestLoadNamesEveryMissingVariable(t *testing.T) {
 	}
 	for _, name := range []string{
 		"EDITY_SITES_FILE", "EDITY_PUBLISHER_GITHUB_APP_ID", "EDITY_PUBLISHER_GITHUB_APP_PRIVATE_KEY",
-		"EDITY_ZITADEL_ISSUER", "EDITY_ZITADEL_CLIENT_ID", "EDITY_ZITADEL_PROJECT_ID", "EDITY_ZITADEL_SERVICE_KEY", "EDITY_SESSION_KEY",
+		"EDITY_ZITADEL_ISSUER", "EDITY_ZITADEL_CLIENT_ID", "EDITY_ZITADEL_PROJECT_ID", "EDITY_ZITADEL_SERVICE_KEY_FILE", "EDITY_SESSION_KEY",
 		"EDITY_SITE_STATUS_URL",
 	} {
 		if !strings.Contains(err.Error(), name+": not set") {
@@ -259,6 +335,15 @@ func newKey(t *testing.T) *rsa.PrivateKey {
 		t.Fatal(err)
 	}
 	return key
+}
+
+func pkcs8(t *testing.T, key *rsa.PrivateKey) string {
+	t.Helper()
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
 }
 
 // serviceKey is key in the JSON file Zitadel hands out for a service user.

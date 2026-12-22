@@ -19,11 +19,15 @@ var (
 	ana     = publish.Client{ID: "2200", Name: "Ana García"}
 )
 
+func serviceUser() (login.ServiceUser, error) {
+	return login.ServiceUser{ID: oidctest.ServiceUserID, KeyID: oidctest.ServiceKeyID, Key: oidctest.ServiceKey()}, nil
+}
+
 func newZitadel(t *testing.T, z *oidctest.Provider) *login.Zitadel {
 	t.Helper()
 	zitadel, err := login.New(login.Options{
 		Issuer: z.Issuer(), ClientID: "337@edity", Key: []byte("0123456789abcdef0123456789abcdef"), ProjectID: oidctest.ProjectID,
-		ServiceUser: login.ServiceUser{ID: oidctest.ServiceUserID, KeyID: oidctest.ServiceKeyID, Key: oidctest.ServiceKey()},
+		ServiceUser: serviceUser,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -133,15 +137,31 @@ func TestASessionWithNoUserIDHoldsNoRole(t *testing.T) {
 
 func TestNewRefusesAMissingServiceUser(t *testing.T) {
 	key := []byte("0123456789abcdef0123456789abcdef")
-	user := login.ServiceUser{ID: "1", KeyID: "2", Key: oidctest.ServiceKey()}
 	for name, options := range map[string]login.Options{
-		"no project": {Key: key, ServiceUser: user},
-		"no user":    {Key: key, ProjectID: "3", ServiceUser: login.ServiceUser{KeyID: "2", Key: user.Key}},
-		"no key ID":  {Key: key, ProjectID: "3", ServiceUser: login.ServiceUser{ID: "1", Key: user.Key}},
-		"no key":     {Key: key, ProjectID: "3", ServiceUser: login.ServiceUser{ID: "1", KeyID: "2"}},
+		"no project": {Key: key, ServiceUser: serviceUser},
+		"no user":    {Key: key, ProjectID: "3"},
 	} {
 		if _, err := login.New(options); err == nil || !strings.Contains(err.Error(), "service user") {
 			t.Errorf("%s: New = %v, want an error about the service user", name, err)
+		}
+	}
+}
+
+func TestAnIncompleteServiceUserIsNoAnswer(t *testing.T) {
+	for name, user := range map[string]login.ServiceUser{
+		"no user":   {KeyID: "2", Key: oidctest.ServiceKey()},
+		"no key ID": {ID: "1", Key: oidctest.ServiceKey()},
+		"no key":    {ID: "1", KeyID: "2"},
+	} {
+		zitadel, err := login.New(login.Options{
+			Issuer: "https://zitadel.invalid", Key: []byte("0123456789abcdef0123456789abcdef"), ProjectID: "3",
+			ServiceUser: func() (login.ServiceUser, error) { return user, nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if held, err := zitadel.HoldsRole(t.Context(), sandbox, ana); err == nil || held || !strings.Contains(err.Error(), "incomplete") {
+			t.Errorf("%s: HoldsRole = %v, %v, want an error saying the key is incomplete", name, held, err)
 		}
 	}
 }
