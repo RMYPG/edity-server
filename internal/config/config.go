@@ -28,6 +28,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -127,6 +128,11 @@ func Load(getenv func(string) string) (Config, error) {
 		return nil
 	})
 	if path := getenv("EDITY_ZITADEL_SERVICE_KEY_FILE"); path != "" {
+		// An error from opening the file quotes its path, and is logged. The
+		// key itself, put here by mistake, is no absolute path.
+		if !filepath.IsAbs(path) {
+			errs = append(errs, errors.New("EDITY_ZITADEL_SERVICE_KEY_FILE: not an absolute path"))
+		}
 		// Not read here: the file may come later than the server, and its key
 		// is replaced while the server runs.
 		cfg.Zitadel.ServiceUser = func() (login.ServiceUser, error) { return readServiceKey(path) }

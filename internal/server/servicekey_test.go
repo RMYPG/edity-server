@@ -159,9 +159,16 @@ func TestWithoutAUsableServiceKeyLoginsGoOnAndPublishRecoversWhenItComes(t *test
 		"cut short": {content: good[:len(good)/2], logged: "not a Zitadel service user's JSON key"},
 		"expired":   {content: keyFile(t, "360000000000000001", newServiceKey(t)), logged: "with the key 360000000000000001: HTTP 400"},
 	}
+	// What ends the first access token, when the key was good at start.
+	later := map[string]func(*loginTest){
+		"at start":                       nil,
+		"once the access token expires":  func(lt *loginTest) { lt.now = lt.now.Add(oidctest.AccessTokenLifetime + time.Minute) },
+		"once Zitadel refuses the token": func(lt *loginTest) { lt.zitadel.RevokeAccessTokens() },
+	}
 	for name, c := range bad {
-		for _, atStart := range []bool{true, false} {
-			t.Run(name+map[bool]string{true: " at start", false: " later"}[atStart], func(t *testing.T) {
+		for when, endToken := range later {
+			atStart := endToken == nil
+			t.Run(name+" "+when, func(t *testing.T) {
 				secret := mountSecret(t)
 				spoil := func() {
 					if c.content != "" {
@@ -182,7 +189,7 @@ func TestWithoutAUsableServiceKeyLoginsGoOnAndPublishRecoversWhenItComes(t *test
 						t.Fatalf("with the key: status = %d, want %d: %s", rec.Code, http.StatusAccepted, rec.Body)
 					}
 					spoil()
-					lt.now = lt.now.Add(oidctest.AccessTokenLifetime + time.Minute)
+					endToken(lt)
 				}
 				before := lt.publisher.calls()
 
