@@ -188,11 +188,18 @@ func (z *Zitadel) accessToken(ctx context.Context, refused string) (string, erro
 	if z.token != "" && z.token != refused && z.now().Add(tokenMargin).Before(z.tokenExpires) {
 		return z.token, nil
 	}
+	user, err := z.serviceUser()
+	if err != nil {
+		return "", fmt.Errorf("reading the service user's key: %w", err)
+	}
+	if user.ID == "" || user.KeyID == "" || user.Key == nil {
+		return "", errors.New("reading the service user's key: it is incomplete")
+	}
 	provider, err := z.discover(ctx)
 	if err != nil {
 		return "", err
 	}
-	assertion, err := z.assertion()
+	assertion, err := z.assertion(user)
 	if err != nil {
 		return "", err
 	}
@@ -215,7 +222,7 @@ func (z *Zitadel) accessToken(ctx context.Context, refused string) (string, erro
 	}
 	decoded := json.NewDecoder(io.LimitReader(res.Body, maxAnswer)).Decode(&answer)
 	if res.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("getting an access token: HTTP %d %s", res.StatusCode, answer.Error)
+		return "", fmt.Errorf("getting an access token with the key %s: HTTP %d %s", user.KeyID, res.StatusCode, answer.Error)
 	}
 	if decoded != nil || answer.AccessToken == "" {
 		return "", errors.New("getting an access token: Zitadel answered with none")
@@ -224,17 +231,17 @@ func (z *Zitadel) accessToken(ctx context.Context, refused string) (string, erro
 	return z.token, nil
 }
 
-// assertion signs the service user's JWT-profile assertion: RS256, with the
+// assertion signs user's JWT-profile assertion: RS256, with the
 // key named by kid, the user as iss and sub, and the issuer as aud.
-func (z *Zitadel) assertion() (string, error) {
+func (z *Zitadel) assertion(user ServiceUser) (string, error) {
 	now := z.now()
-	header, err := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT", "kid": z.serviceUser.KeyID})
+	header, err := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT", "kid": user.KeyID})
 	if err != nil {
 		return "", err
 	}
 	claims, err := json.Marshal(map[string]any{
-		"iss": z.serviceUser.ID,
-		"sub": z.serviceUser.ID,
+		"iss": user.ID,
+		"sub": user.ID,
 		"aud": z.issuer,
 		"iat": now.Add(-assertionBackdate).Unix(),
 		"exp": now.Add(assertionLifetime).Unix(),
@@ -244,7 +251,7 @@ func (z *Zitadel) assertion() (string, error) {
 	}
 	unsigned := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(claims)
 	digest := sha256.Sum256([]byte(unsigned))
-	signature, err := rsa.SignPKCS1v15(nil, z.serviceUser.Key, crypto.SHA256, digest[:])
+	signature, err := rsa.SignPKCS1v15(nil, user.Key, crypto.SHA256, digest[:])
 	if err != nil {
 		return "", err
 	}

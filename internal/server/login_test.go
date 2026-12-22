@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"bytes"
 	"crypto/rsa"
 	"encoding/base64"
 	"io"
@@ -55,13 +56,16 @@ type loginTest struct {
 	now        time.Time
 	key        []byte
 	serviceKey *rsa.PrivateKey
-	handler    http.Handler
+	// serviceUser takes the place of serviceKey when it is set.
+	serviceUser func() (login.ServiceUser, error)
+	logs        *bytes.Buffer
+	handler     http.Handler
 }
 
 func newLoginTest(t *testing.T) *loginTest {
 	t.Helper()
 	lt := &loginTest{
-		t: t, zitadel: oidctest.New(t, clientID), now: time.Now(), key: sessionKey, serviceKey: oidctest.ServiceKey(),
+		t: t, zitadel: oidctest.New(t, clientID), now: time.Now(), key: sessionKey, serviceKey: oidctest.ServiceKey(), logs: &bytes.Buffer{},
 		publisher: &fakePublisher{published: publish.Published{SHA: "4f9d2c1a7b3e8f60d5a9c2b1e7f40386a5d1c9e2", Version: release.Version{1, 4, 3}}},
 	}
 	lt.start()
@@ -77,15 +81,21 @@ func (lt *loginTest) start() {
 		lt.t.Fatal(err)
 	}
 	lt.zitadel.Now = func() time.Time { return lt.now }
+	serviceUser := lt.serviceUser
+	if serviceUser == nil {
+		serviceUser = func() (login.ServiceUser, error) {
+			return login.ServiceUser{ID: oidctest.ServiceUserID, KeyID: oidctest.ServiceKeyID, Key: lt.serviceKey}, nil
+		}
+	}
 	zitadel, err := login.New(login.Options{
 		Issuer: lt.zitadel.Issuer(), ClientID: clientID, Key: lt.key, ProjectID: oidctest.ProjectID,
-		ServiceUser: login.ServiceUser{ID: oidctest.ServiceUserID, KeyID: oidctest.ServiceKeyID, Key: lt.serviceKey},
+		ServiceUser: serviceUser,
 		Now:         func() time.Time { return lt.now },
 	})
 	if err != nil {
 		lt.t.Fatal(err)
 	}
-	lt.handler = apitest.Handler(lt.t, server.New(sites, slog.New(slog.NewJSONHandler(io.Discard, nil)), server.Services{
+	lt.handler = apitest.Handler(lt.t, server.New(sites, slog.New(slog.NewJSONHandler(lt.logs, nil)), server.Services{
 		Sessions: zitadel, Login: zitadel, Publisher: lt.publisher, Tracker: &fakeTracker{},
 	}))
 }

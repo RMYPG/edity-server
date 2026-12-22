@@ -3,6 +3,7 @@ package server_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -200,7 +201,7 @@ func newServer(t *testing.T, logs io.Writer) http.Handler {
 	// These tests never get as far as asking Zitadel anything.
 	zitadel, err := login.New(login.Options{
 		Issuer: "https://zitadel.invalid", ClientID: "337@edity", Key: sessionKey, ProjectID: oidctest.ProjectID,
-		ServiceUser: login.ServiceUser{ID: oidctest.ServiceUserID, KeyID: oidctest.ServiceKeyID, Key: oidctest.ServiceKey()},
+		ServiceUser: func() (login.ServiceUser, error) { return login.ServiceUser{}, errors.New("no key") },
 	})
 	if err != nil {
 		t.Fatalf("login.New: %v", err)

@@ -1,10 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"testing"
+
+	"github.com/RMYPG/edity-server/internal/login"
 )
 
 func TestTheServerBoundsEveryPhaseOfAConnection(t *testing.T) {
@@ -24,5 +29,23 @@ func TestTheServerBoundsEveryPhaseOfAConnection(t *testing.T) {
 	}
 	if srv.ReadTimeout < srv.ReadHeaderTimeout {
 		t.Errorf("ReadTimeout %v is shorter than ReadHeaderTimeout %v", srv.ReadTimeout, srv.ReadHeaderTimeout)
+	}
+}
+
+func TestTheServerSaysAtStartThatItHasNoServiceKey(t *testing.T) {
+	for name, c := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"with a key":    {},
+		"without a key": {err: errors.New("/var/run/key.json: empty"), want: true},
+	} {
+		var logs bytes.Buffer
+
+		warnWithoutServiceKey(slog.New(slog.NewTextHandler(&logs, nil)), func() (login.ServiceUser, error) { return login.ServiceUser{}, c.err })
+
+		if got := strings.Contains(logs.String(), "/var/run/key.json: empty"); got != c.want {
+			t.Errorf("%s: the log is %q", name, logs.String())
+		}
 	}
 }

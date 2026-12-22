@@ -115,8 +115,12 @@ type Options struct {
 	Key []byte
 	// ProjectID is the Edity project, where each Site has its role.
 	ProjectID string
-	// ServiceUser is who the server asks Zitadel about roles as.
-	ServiceUser ServiceUser
+	// ServiceUser returns who the server asks Zitadel about roles as, with
+	// its key as it is now. It is called before each token exchange, since the
+	// key is replaced while the server runs. While it returns an error no role
+	// can be checked, and logins go on. Its error is logged, so it must not
+	// quote the key.
+	ServiceUser func() (ServiceUser, error)
 	// HTTP is how the server calls Zitadel. A client with a 10-second
 	// timeout when it is nil.
 	HTTP *http.Client
@@ -131,7 +135,7 @@ type Zitadel struct {
 	issuer      string
 	clientID    string
 	projectID   string
-	serviceUser ServiceUser
+	serviceUser func() (ServiceUser, error)
 	sealer      sealer
 	client      *http.Client
 	// api calls Zitadel as the service user. It follows no redirect, so that
@@ -167,9 +171,9 @@ func (l lock) acquire(ctx context.Context) error {
 func (l lock) release() { <-l }
 
 // New returns a Zitadel. Its error says only that the key is wrong, or that
-// the service user is missing: no key is ever in it.
+// the project or the service user is missing: no key is ever in it.
 func New(o Options) (*Zitadel, error) {
-	if o.ProjectID == "" || o.ServiceUser.ID == "" || o.ServiceUser.KeyID == "" || o.ServiceUser.Key == nil {
+	if o.ProjectID == "" || o.ServiceUser == nil {
 		return nil, errors.New("the Edity project or the Zitadel service user is missing")
 	}
 	block, err := aes.NewCipher(o.Key)
