@@ -142,6 +142,32 @@ The commands are subcommands of the same binary, each in a file of its own in `c
 - `edity-server setup`, as `edity_command`, creates an Organization with its first Administrator, its Site and their Grant, or nothing at all. It starts with the Developer's own Person, who the history says did it, and asks for a reason.
 - `edity-server check`, as `edity_command`, tells whether a Person may `view`, `edit` or `publish` on a Site. It exits with 0 for a no as well, and with 1 when there is no answer.
 
+### Managing access
+
+Until there are screens, the Developer manages access with these commands, as `edity_command`. Nobody changes it with SQL by hand: that would leave no event and no reason. In the examples, `$ID` is the Organization's ID, which `setup` and `show` print, and `-subject` the ID of a Person's account at `EDITY_ZITADEL_ISSUER`. Every command but `show` also takes `-developer-subject`, your own account, and `-reason`, left out here. Names and addresses don't belong in a reason.
+
+| To | Command |
+| --- | --- |
+| Give Permissions, on some Sites or all, for good or until a date | `grant -organization $ID -subject 123 -sites shop,bakery -permissions view,edit`<br>`grant -organization $ID -subject 123 -name Carmen -all-sites -permissions publish -until 2027-01-31T18:00:00+01:00` |
+| Remove them | `revoke -organization $ID -subject 123 -sites shop -permissions publish`<br>`revoke -organization $ID -subject 123 -all-sites -permissions all`<br>`revoke -organization $ID -subject 123 -grant $GRANT -permissions all` |
+| Take someone out of an Organization | `remove -organization $ID -subject 123` |
+| Appoint an Administrator | `appoint -organization $ID -subject 123` |
+| Pause or resume a Site or an Organization | `pause -site shop`, `resume -organization $ID` |
+| Pause every Organization | `pause -all-organizations` |
+| Rename a Site's address name | `rename -site shop -to boutique` |
+| Erase a Person | `erase -subject 123` |
+| Give an Administrator to an Organization that has none left | `recover -organization $ID -subject 123` |
+| See Organizations, Sites, Members and Grants, or what one Person has | `show`, `show -organization $ID`, `show -subject 123` |
+
+- A flag given twice is refused, and nothing is done: several Sites or Permissions go in one flag, with commas.
+- A command does all of its work or none, and the changes of access run one at a time. When the database doesn't confirm a change, the command says that it can't tell: look with `show` before trying again.
+- The answer lists the events the command left and, when it was about a Person, what access they have now. It names nobody, because logs would outlive an erased Person. `show` does print the names of Organizations and, unless it is about one Person, the IDs of their Members' accounts, so don't keep its output in logs.
+- `grant` makes the Person a Member if they aren't one, and `grant`, `appoint` and `recover` create the Person if `-name` says what to call them. Grants add up. What a Collaborator's Person was given beyond the Owner's cap is listed under `limited_by_owner`.
+- `revoke -sites` takes from the Grants on those Sites, and `-all-sites` from those on all Sites, so the other kind can still allow the same: the answer shows it. The Person stays a Member.
+- An Organization keeps at least one Administrator who is enabled and wasn't erased. To replace the last one, `appoint` the next and then `remove` them. `recover` is for an Organization that has none left, and makes the ones who can't act plain Members.
+- `erase` can't be undone. Delete the Person's account in Zitadel first: whoever signs in with it later is someone new to Edity, without access.
+- After restoring the database, nothing in it tells what changed since the backup: access removed since then is back, and a pause made since then is gone. Before the server starts, run `pause -all-organizations`, whose answer lists the Organizations it paused and not those that were paused already. A pause doesn't stop viewing, so also before the server starts, repeat the removals, the erasures and the pauses of Sites you know of. Then `resume` each Organization once its Administrator has confirmed what `show -organization` lists, but not one you had paused for another reason.
+
 A migration only adds: tables, rows or nullable columns. The previous image then still runs on the new tables, and refuses what it doesn't know. A migration that was applied never changes, and `migrate` refuses one that did.
 
 ## Content files and Prettier
