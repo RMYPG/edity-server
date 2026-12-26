@@ -14,6 +14,16 @@ gh = "2.102.0"
 # checkout. The same version as edity's mise.toml.
 node = "24.22.1"
 
+# The PostgreSQL the tests run on, the major version of Edity's database:
+# internal/postgrestest starts one for each package that needs it. The archive
+# brings the libraries it needs, so neither Docker nor the system's packages are.
+# mise checks its attestation, and its digest where it is written here.
+[tools."github:theseus-rs/postgresql-binaries"]
+version = "18.7.0"
+
+[tools."github:theseus-rs/postgresql-binaries".platforms]
+linux-x64 = { checksum = "sha256:53ca01952cb581145e4fb16b6b3b675da345a82879f350707b9f65863a0642f4" }
+
 # Placeholders so that mise run dev and the sandbox checks, which read the whole
 # configuration, can start. The login answers 503 until Infisical's dev secrets
 # hold Zitadel's real values, which take the place of these. The session key is
