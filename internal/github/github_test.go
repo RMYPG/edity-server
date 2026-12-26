@@ -50,6 +50,9 @@ type fakeGitHub struct {
 	writes    []string
 	lastWrite map[string]any
 	issuesOff bool
+	// compared answers a comparison, by its two commits and page, and pushes
+	// the activity of main, by its query.
+	compared, pushes map[string]any
 }
 
 func newFake(t *testing.T) (*fakeGitHub, *App) {
@@ -170,6 +173,10 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 			"author":  map[string]any{"login": "edity-publisher[bot]", "type": "Bot"},
 			"parents": []map[string]any{{"sha": "1111000000000000000000000000000000000000"}},
 		}})
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/RMYPG/edity-sandbox/compare/") && f.compared[r.URL.Path[len("/repos/RMYPG/edity-sandbox/compare/"):]+"?"+r.URL.RawQuery] != nil:
+		writeJSON(w, http.StatusOK, f.compared[r.URL.Path[len("/repos/RMYPG/edity-sandbox/compare/"):]+"?"+r.URL.RawQuery])
+	case r.Method == http.MethodGet && r.URL.Path == "/repos/RMYPG/edity-sandbox/activity" && f.pushes[r.URL.RawQuery] != nil:
+		writeJSON(w, http.StatusOK, f.pushes[r.URL.RawQuery])
 	case (r.Method == http.MethodPost || r.Method == http.MethodPatch) && strings.HasPrefix(r.URL.Path, "/repos/RMYPG/edity-sandbox/issues"):
 		if r.Header.Get("Content-Type") != "application/json" {
 			f.t.Errorf("%s %s sent as %q", r.Method, r.URL.Path, r.Header.Get("Content-Type"))
@@ -426,6 +433,10 @@ func TestCreateCommitTellsWhenItCannotTell(t *testing.T) {
 			conn, _, _ := http.NewResponseController(w).Hijack()
 			_ = conn.Close()
 		},
+		// As when GitHub runs out of time.
+		"an error without a type": func(w http.ResponseWriter, _ map[string]any) {
+			writeJSON(w, http.StatusOK, map[string]any{"errors": []map[string]any{{"message": "Something went wrong while executing your query."}}})
+		},
 		"no commit": func(w http.ResponseWriter, _ map[string]any) {
 			writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"createCommitOnBranch": nil}})
 		},
@@ -446,6 +457,95 @@ func TestCreateCommitTellsWhenItCannotTell(t *testing.T) {
 	var gerr *Error
 	if _, err := repo.CreateCommit(t.Context(), commit); !errors.As(err, &gerr) || errors.Is(err, ErrUncertain) {
 		t.Errorf("after a FORBIDDEN: %v, want an Error", err)
+	}
+}
+
+func TestCreateCommitTellsOfACommitDespiteAnError(t *testing.T) {
+	f, app := newFake(t)
+	f.mutation = func(w http.ResponseWriter, _ map[string]any) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"data":   map[string]any{"createCommitOnBranch": map[string]any{"commit": map[string]any{"oid": "bbbb"}}},
+			"errors": []map[string]any{{"type": "FORBIDDEN", "message": "one field"}},
+		})
+	}
+	sha, err := app.Repo("RMYPG", "edity-sandbox").CreateCommit(t.Context(), NewCommit{Branch: "main", Parent: f.head, Message: "content: publish home"})
+	if err != nil || sha != "bbbb" {
+		t.Errorf("CreateCommit = %q, %v, want the commit", sha, err)
+	}
+}
+
+func TestSinceReadsEveryPageAndTellsWhoGitHubVerified(t *testing.T) {
+	f, app := newFake(t)
+	repo := app.Repo("RMYPG", "edity-sandbox")
+	const bot = "edity-publisher[bot]"
+	listed := func(sha string, login any, verified bool) map[string]any {
+		c := map[string]any{"sha": sha, "author": nil, "commit": map[string]any{
+			"message": "of " + sha, "author": map[string]any{"name": bot}, "verification": map[string]any{"verified": verified},
+		}}
+		if login != nil {
+			c["author"] = map[string]any{"login": login}
+		}
+		return c
+	}
+	page := func(status string, total int, commits ...any) map[string]any {
+		return map[string]any{"status": status, "total_commits": total, "commits": commits}
+	}
+	f.compared = map[string]any{
+		"base...head?per_page=100&page=1":    page("ahead", 4, listed("c1", bot, true), listed("c2", bot, false)),
+		"base...head?per_page=100&page=2":    page("ahead", 4, listed("c3", nil, true), listed("c4", "someone", true)),
+		"base...base?per_page=100&page=1":    page("identical", 0),
+		"base...other?per_page=100&page=1":   page("diverged", 1, listed("c1", bot, true)),
+		"base...older?per_page=100&page=1":   page("behind", 0),
+		"base...missing?per_page=100&page=1": page("ahead", 2, listed("c1", bot, true)),
+		"base...missing?per_page=100&page=2": page("ahead", 2),
+	}
+
+	got, err := repo.Since(t.Context(), "base", "head")
+	if err != nil || len(got) != 4 {
+		t.Fatalf("Since = %+v, %v, want 4 commits", got, err)
+	}
+	for i, verified := range []string{bot, "", "", "someone"} {
+		sha := fmt.Sprintf("c%d", i+1)
+		if got[i].SHA != sha || got[i].Message != "of "+sha || got[i].Author != bot || got[i].Verified != verified {
+			t.Errorf("commit %d is %+v, want %s verified as %q", i, got[i], sha, verified)
+		}
+	}
+	if got, err := repo.Since(t.Context(), "base", "base"); err != nil || len(got) != 0 {
+		t.Errorf("Since itself = %+v, %v, want none", got, err)
+	}
+	for _, head := range []string{"other", "older"} {
+		if got, err := repo.Since(t.Context(), "base", head); !errors.Is(err, ErrNotAfter) || got != nil {
+			t.Errorf("Since on %s = %+v, %v, want ErrNotAfter", head, got, err)
+		}
+	}
+	if got, err := repo.Since(t.Context(), "base", "missing"); err == nil {
+		t.Errorf("Since = %+v without a commit GitHub counted, want an error", got)
+	}
+	if _, err := repo.Since(t.Context(), "gone", "head"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Since a commit that is gone: %v, want ErrNotFound", err)
+	}
+}
+
+func TestLastRewriteIsTheNewestForcePush(t *testing.T) {
+	const query = "activity_type=force_push&per_page=1&ref=refs%2Fheads%2Fmain"
+	f, app := newFake(t)
+	repo := app.Repo("RMYPG", "edity-sandbox")
+	for name, c := range map[string]struct {
+		pushes any
+		want   time.Time
+		fails  bool
+	}{
+		"never":      {pushes: []any{}},
+		"once":       {pushes: []any{map[string]any{"timestamp": "2026-10-29T11:59:00Z", "activity_type": "force_push"}}, want: time.Date(2026, 10, 29, 11, 59, 0, 0, time.UTC)},
+		"no time":    {pushes: []any{map[string]any{}}, fails: true},
+		"no answers": {fails: true},
+	} {
+		f.mu.Lock()
+		f.pushes = map[string]any{query: c.pushes}
+		f.mu.Unlock()
+		if got, err := repo.LastRewrite(t.Context(), "main"); !got.Equal(c.want) || (err != nil) != c.fails {
+			t.Errorf("%s: LastRewrite = %v, %v, want %v", name, got, err, c.want)
+		}
 	}
 }
 

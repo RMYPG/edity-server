@@ -373,6 +373,10 @@ type GitCommit struct {
 	Author string
 	// Committed is when it was committed.
 	Committed time.Time
+	// Verified is the login of the account that GitHub verified made it, or
+	// "" when it verified none. Anyone can write another's name as Author. Only
+	// Since tells it.
+	Verified string
 }
 
 // GitCommit returns the commit sha, or ErrNotFound when the repository has
@@ -432,6 +436,75 @@ func (r *Repo) Commits(ctx context.Context, ref, path string) ([]GitCommit, erro
 		commits = append(commits, c)
 	}
 	return commits, nil
+}
+
+// ErrNotAfter is a commit that does not come after another.
+var ErrNotAfter = errors.New("the commit does not come after the other")
+
+// Since returns every commit that head has and base has not, oldest first,
+// however many there are. When head does not come after base, as when the
+// branch was rewritten, it returns ErrNotAfter. Both are full shas, so the
+// answer never changes.
+func (r *Repo) Since(ctx context.Context, base, head string) ([]GitCommit, error) {
+	var commits []GitCommit
+	for page := 1; ; page++ {
+		var compared struct {
+			Status  string `json:"status"`
+			Total   int    `json:"total_commits"`
+			Commits []struct {
+				SHA    string `json:"sha"`
+				Author *struct {
+					Login string `json:"login"`
+				} `json:"author"`
+				Commit struct {
+					Message string `json:"message"`
+					Author  struct {
+						Name string `json:"name"`
+					} `json:"author"`
+					Verification struct {
+						Verified bool `json:"verified"`
+					} `json:"verification"`
+				} `json:"commit"`
+			} `json:"commits"`
+		}
+		path := "/repos/" + r.path("compare", base+"..."+head) + "?per_page=100&page=" + strconv.Itoa(page)
+		if err := r.get(ctx, path, &compared); err != nil {
+			return nil, err
+		}
+		if compared.Status != "ahead" && compared.Status != "identical" {
+			return nil, fmt.Errorf("%s from %s: %w", head, base, ErrNotAfter)
+		}
+		for _, l := range compared.Commits {
+			c := GitCommit{SHA: l.SHA, Message: l.Commit.Message, Author: l.Commit.Author.Name}
+			if l.Commit.Verification.Verified && l.Author != nil {
+				c.Verified = l.Author.Login
+			}
+			commits = append(commits, c)
+		}
+		if len(commits) >= compared.Total {
+			return commits, nil
+		}
+		if len(compared.Commits) == 0 {
+			return nil, fmt.Errorf("%s: GitHub listed %d of the %d commits since %s", r, len(commits), compared.Total, base)
+		}
+	}
+}
+
+// LastRewrite returns when branch was last force pushed, which can take commits
+// away from it, or the zero time when it never was.
+func (r *Repo) LastRewrite(ctx context.Context, branch string) (time.Time, error) {
+	var pushes []struct {
+		Timestamp time.Time `json:"timestamp"`
+	}
+	// The newest comes first.
+	query := url.Values{"ref": {"refs/heads/" + branch}, "activity_type": {"force_push"}, "per_page": {"1"}}
+	if err := r.get(ctx, "/repos/"+r.path("activity")+"?"+query.Encode(), &pushes); err != nil || len(pushes) == 0 {
+		return time.Time{}, err
+	}
+	if pushes[0].Timestamp.IsZero() {
+		return time.Time{}, fmt.Errorf("%s: GitHub did not tell when %s was force pushed", r, branch)
+	}
+	return pushes[0].Timestamp, nil
 }
 
 // request is one call to GitHub.

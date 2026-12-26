@@ -105,18 +105,26 @@ func created(data []byte) (string, error) {
 	if err := json.Unmarshal(data, &answer); err != nil {
 		return "", fmt.Errorf("%w: its answer is not JSON: %w", ErrUncertain, err)
 	}
+	if c := answer.Data.CreateCommitOnBranch; c != nil && c.Commit.OID != "" {
+		return c.Commit.OID, nil
+	}
 	if len(answer.Errors) > 0 {
 		var messages []string
+		typed := true
 		for _, e := range answer.Errors {
 			if e.Type == "STALE_DATA" {
 				return "", fmt.Errorf("%w: %s", ErrStale, e.Message)
 			}
 			messages = append(messages, e.Message)
+			typed = typed && e.Type != ""
 		}
-		return "", &Error{Call: "createCommitOnBranch", Status: http.StatusOK, Message: strings.Join(messages, "; ")}
+		err := &Error{Call: "createCommitOnBranch", Status: http.StatusOK, Message: strings.Join(messages, "; ")}
+		if !typed {
+			// GitHub gives a refusal its type. Without one it broke on the
+			// way, as when it runs out of time.
+			return "", fmt.Errorf("%w: %w", ErrUncertain, err)
+		}
+		return "", err
 	}
-	if answer.Data.CreateCommitOnBranch == nil || answer.Data.CreateCommitOnBranch.Commit.OID == "" {
-		return "", fmt.Errorf("%w: it answered no commit", ErrUncertain)
-	}
-	return answer.Data.CreateCommitOnBranch.Commit.OID, nil
+	return "", fmt.Errorf("%w: it answered no commit", ErrUncertain)
 }
