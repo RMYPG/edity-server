@@ -8,7 +8,7 @@ import (
 )
 
 func TestTheDatabaseIsPostgreSQL18(t *testing.T) {
-	conn := postgrestest.New(t).Connect(t, database.Runtime)
+	conn := postgrestest.New(t).Connect(t, database.Owner)
 
 	var version int
 	if err := conn.QueryRow(t.Context(), "SELECT current_setting('server_version_num')::int").Scan(&version); err != nil {
@@ -31,16 +31,38 @@ func TestEachTestHasADatabaseOfItsOwn(t *testing.T) {
 
 // Rights that only a test's role had would hide one that a migration forgets.
 func TestNoRoleHasMoreRightsThanThePlatformGivesIt(t *testing.T) {
-	db := postgrestest.New(t)
+	conn := postgrestest.New(t).Connect(t, database.Owner)
 	for role, owns := range map[string]bool{database.Owner: true, database.Runtime: false, database.Command: false} {
-		var super, creates bool
-		err := db.Connect(t, role).QueryRow(t.Context(),
-			"SELECT rolsuper, has_schema_privilege('public', 'CREATE') FROM pg_roles WHERE rolname = current_user").Scan(&super, &creates)
+		var super, creates, connects, elsewhere bool
+		err := conn.QueryRow(t.Context(), `SELECT rolsuper, has_schema_privilege(rolname, 'public', 'CREATE'),
+			has_database_privilege(rolname, current_database(), 'CONNECT'),
+			has_database_privilege(rolname, 'postgres', 'CONNECT') OR has_database_privilege(rolname, 'template1', 'CONNECT')
+			FROM pg_roles WHERE rolname = $1`, role).Scan(&super, &creates, &connects, &elsewhere)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if super || creates != owns {
-			t.Errorf("%s: superuser %v, may create tables %v; want false, %v", role, super, creates, owns)
+		if super || creates != owns || connects != owns || elsewhere {
+			t.Errorf("%s: superuser %v, may create tables %v, connect %v, connect to PostgreSQL's own databases %v; want false, %v, %v, false",
+				role, super, creates, connects, elsewhere, owns, owns)
 		}
+	}
+}
+
+// PostgreSQL leaves a database's own rights out of its copies.
+func TestAMigratedDatabaseHasTheRightsTheMigrationsGive(t *testing.T) {
+	const rights = "SELECT datacl::text FROM pg_database WHERE datname = current_database()"
+	made := postgrestest.New(t).Connect(t, database.Owner)
+	if _, err := database.Migrate(t.Context(), made); err != nil {
+		t.Fatal(err)
+	}
+	var want, got string
+	if err := made.QueryRow(t.Context(), rights).Scan(&want); err != nil {
+		t.Fatal(err)
+	}
+	if err := postgrestest.Migrated(t).Connect(t, database.Owner).QueryRow(t.Context(), rights).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Errorf("Migrated has the rights %s, and a migrated database %s", got, want)
 	}
 }

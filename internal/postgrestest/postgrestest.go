@@ -5,8 +5,10 @@
 // when the test process ends, however it ends.
 //
 // Its roles are those of Edity's database, which the platform creates, not a
-// migration. Only tests import it, and only from a package's external tests
-// when that package is internal/database.
+// migration. A database starts with the rights that the platform's operator,
+// CloudNativePG, leaves it: unlike PostgreSQL's own default, none of those
+// roles may connect to it but its owner. Only tests import it, and only
+// from a package's external tests when that package is internal/database.
 package postgrestest
 
 import (
@@ -71,18 +73,33 @@ func running(t testing.TB) *server {
 
 func (s *server) create(t testing.TB, template string) *Database {
 	t.Helper()
-	db := &Database{server: s, name: fmt.Sprintf("test_%d", s.databases.Add(1))}
-	if err := s.exec(fmt.Sprintf("CREATE DATABASE %s OWNER %s TEMPLATE %s", db.name, database.Owner, template)); err != nil {
+	// A name that SQL has to quote, since no migration may count on another.
+	db := &Database{server: s, name: fmt.Sprintf("test-%d", s.databases.Add(1))}
+	if err := s.createDatabase(db.name, template); err != nil {
 		t.Fatalf("creating the test's database: %v", err)
 	}
 	t.Cleanup(func() {
 		// Forced, since a failed test may leave a connection open.
-		if err := s.exec(fmt.Sprintf("DROP DATABASE %s WITH (FORCE)", db.name)); err != nil {
+		if err := s.exec(fmt.Sprintf("DROP DATABASE %s WITH (FORCE)", quoted(db.name))); err != nil {
 			t.Errorf("dropping the test's database: %v", err)
 		}
 	})
 	return db
 }
+
+// createDatabase makes a database that belongs to database.Owner: a copy of
+// template, with the same rights, or an empty one from template0.
+func (s *server) createDatabase(name, template string) error {
+	rights := fmt.Sprintf("REVOKE CONNECT ON DATABASE %s FROM PUBLIC", quoted(name))
+	if template != "template0" {
+		// PostgreSQL leaves a database's own rights out of a copy.
+		rights = fmt.Sprintf(`UPDATE pg_database SET datacl = (SELECT datacl FROM pg_database WHERE datname = '%s')
+			WHERE datname = '%s'`, template, name)
+	}
+	return s.exec(fmt.Sprintf("CREATE DATABASE %s OWNER %s TEMPLATE %s", quoted(name), database.Owner, quoted(template)), rights)
+}
+
+func quoted(name string) string { return pgx.Identifier{name}.Sanitize() }
 
 // URL is the address of the database for role, as EDITY_DATABASE_URL holds it.
 func (db *Database) URL(role string) string { return db.server.url(role, db.name) }
@@ -115,7 +132,7 @@ type server struct {
 const migrated = "migrated"
 
 func (s *server) migrate() error {
-	if err := s.exec(fmt.Sprintf("CREATE DATABASE %s OWNER %s TEMPLATE template0", migrated, database.Owner)); err != nil {
+	if err := s.createDatabase(migrated, "template0"); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), startTimeout)
@@ -208,7 +225,8 @@ func (s *server) run() error {
 		}
 	}
 	return s.exec(fmt.Sprintf("CREATE ROLE %s LOGIN; CREATE ROLE %s LOGIN; CREATE ROLE %s LOGIN",
-		database.Owner, database.Runtime, database.Command))
+		database.Owner, database.Runtime, database.Command),
+		"REVOKE CONNECT ON DATABASE postgres, template1 FROM PUBLIC")
 }
 
 func (s *server) url(role, name string) string {
@@ -218,8 +236,8 @@ func (s *server) url(role, name string) string {
 	}).String()
 }
 
-// exec runs statements as the superuser.
-func (s *server) exec(statements string) error {
+// exec runs statements as the superuser, one after another.
+func (s *server) exec(statements ...string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), startTimeout)
 	defer cancel()
 	conn, err := pgx.Connect(ctx, s.url(Superuser, "postgres"))
@@ -227,6 +245,10 @@ func (s *server) exec(statements string) error {
 		return err
 	}
 	defer func() { _ = conn.Close(ctx) }()
-	_, err = conn.Exec(ctx, statements)
-	return err
+	for _, statement := range statements {
+		if _, err := conn.Exec(ctx, statement); err != nil {
+			return err
+		}
+	}
+	return nil
 }
