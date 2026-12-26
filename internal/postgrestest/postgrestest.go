@@ -6,8 +6,8 @@
 //
 // Its roles are those of Edity's database, which the platform creates, not a
 // migration. A database starts with the rights that the platform's operator,
-// CloudNativePG, leaves it: unlike PostgreSQL's own default, no role may
-// connect to it but its owner and a superuser. Only tests import it, and only
+// CloudNativePG, leaves it: unlike PostgreSQL's own default, none of those
+// roles may connect to it but its owner. Only tests import it, and only
 // from a package's external tests when that package is internal/database.
 package postgrestest
 
