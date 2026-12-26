@@ -117,12 +117,11 @@ paths:
       tags: [Login]
       summary: Finish logging in
       description: |
-        Where Zitadel sends the browser back after a login. When the Client
-        belongs to the Site's organization (`zitadelOrganizationId` in the
-        Sites file) and has its role (`zitadelRole`), it sets the session
-        cookie and the `edity=1` marker and goes back to the path the login
-        was asked to `return` to (A1). The browser navigates here; the Editor
-        does not fetch it.
+        Where Zitadel sends the browser back after a login. Zitadel tells who
+        the person is, and Edity's own database what they may do: when they
+        may view the Site, it sets the session cookie and the `edity=1` marker
+        and goes back to the path the login was asked to `return` to (A1). The
+        browser navigates here; the Editor does not fetch it.
       security: []
       parameters:
         - name: code
@@ -175,11 +174,22 @@ paths:
                 $ref: '#/components/schemas/Message'
         '403':
           description: |
-            The person who logged in does not belong to the Site's
-            organization or does not have its role, so is not one of its
-            Clients, or Zitadel gives them no name, which every Publish
-            records. No session, and any session the browser had is
-            cleared (A1).
+            The person who logged in may not view the Site, or their account
+            can't be let in. No session, and any session the browser had is
+            cleared (A1). The message says why, for the person themselves, and
+            ends with one of these codes in brackets:
+
+            - `permission_denied`: they have access to the Site, but not to
+              view it.
+            - `expired`: their access ended on its date.
+            - `no_access`: they have none, such as someone who logs in for the
+              first time, whom the message tells that they have no Sites yet.
+            - `wrong_account`: the account is of another Zitadel organization
+              than Edity's people.
+            - `email_unverified`: the account's email address isn't confirmed.
+
+            It has no code when the account has no name that can be shown to
+            other people: none, an email address, or characters nobody sees.
           content:
             text/plain:
               schema:
@@ -187,7 +197,13 @@ paths:
         '404':
           $ref: '#/components/responses/UnknownSite'
         '503':
-          $ref: '#/components/responses/ZitadelUnavailable'
+          description: |
+            Zitadel or Edity's database could not be reached, so the Client
+            can't log in for now. No session.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/Message'
 
   /_edity/api/auth/logout:
     post:
@@ -222,9 +238,9 @@ paths:
       tags: [Login]
       summary: Who is logged in
       description: |
-        The Client the session is for. The session cookie is `HttpOnly`, so
-        the Editor asks here before it starts, and removes itself on a 401
-        (A4).
+        The Client the session is for, when they may edit the Site. The session
+        cookie is `HttpOnly`, so the Editor asks here before it starts, and
+        removes itself on a 401 (A4).
       responses:
         '200':
           description: The Client is logged in.
@@ -239,9 +255,11 @@ paths:
         '401':
           $ref: '#/components/responses/NoSession'
         '403':
-          $ref: '#/components/responses/ForeignOrigin'
+          $ref: '#/components/responses/Refused'
         '404':
           $ref: '#/components/responses/UnknownSite'
+        '503':
+          $ref: '#/components/responses/AccessUnknown'
 
   /_edity/api/publish:
     post:
@@ -259,13 +277,12 @@ paths:
         patch bump of the Site's `package.json`, which a workflow in the
         Site repository then cuts as a Release (V3).
 
-        A session can outlive the Client's role. So once the request is
-        validated, and before it counts against the Site's rate limit, the
-        server asks Zitadel whether the session's Client still holds the
-        Site's role (A1). It remembers no answer, though Zitadel's list
-        trails its writes, so a role removed only just now can still pass.
-        Only a Publish asks: `GET /_edity/api/session` answers from the
-        session alone.
+        A session can outlive the Client's access, so the server asks Edity's
+        database at each Publish whether they may publish: once the request is
+        validated, before it counts against the Site's rate limit, and again
+        just before it commits, when it knows what kinds of Field the Changes
+        write. Access removed until then stops the Publish. A Publish that is
+        past it finishes.
 
         The Release ships everything on `main`. Once it has answered, the
         server reports on an issue of the Site repository the commits since
@@ -334,26 +351,14 @@ paths:
                 $ref: '#/components/schemas/Message'
         '401':
           description: |
-            No session, or an expired one, or the session's Client no longer
-            holds the Site's role in Zitadel as someone of its organization,
-            which ends the session. Nothing
-            was committed. The Client logs in again (A3), where a login
-            without the role is refused.
-          headers:
-            Set-Cookie:
-              description: |
-                Sent only when the Client no longer holds the role as
-                someone of the Site's organization: clears the session cookie
-                `edity_session` and the marker `edity`, with one `Set-Cookie`
-                header for each.
-              schema:
-                type: string
+            No session, or one that no longer counts. Nothing was committed. The
+            Client logs in again (A3).
           content:
             text/plain:
               schema:
                 $ref: '#/components/schemas/Message'
         '403':
-          $ref: '#/components/responses/ForeignOrigin'
+          $ref: '#/components/responses/Refused'
         '404':
           $ref: '#/components/responses/UnknownSite'
         '413':
@@ -425,8 +430,8 @@ paths:
                 $ref: '#/components/schemas/Message'
         '503':
           description: |
-            The Publish did not go through for now: Zitadel could not say
-            whether the Client still holds the Site's role, GitHub could not
+            The Publish did not go through for now: Edity's database could not
+            say whether the Client may publish, GitHub could not
             be reached or is limiting the server's requests, or `main` kept
             moving while the server committed. The session stays, and the
             Client can publish again later. Nothing was committed, with one
@@ -485,7 +490,7 @@ paths:
         '401':
           $ref: '#/components/responses/NoSession'
         '403':
-          $ref: '#/components/responses/ForeignOrigin'
+          $ref: '#/components/responses/Refused'
         '404':
           description: |
             The hostname is not one of a configured Site's, or `sha` is not
@@ -509,8 +514,9 @@ paths:
                 $ref: '#/components/schemas/Message'
         '503':
           description: |
-            GitHub could not be reached or is limiting the server's requests,
-            or the platform's rollout status service could not be reached or
+            Edity's database could not say whether the Client may view the
+            Site, GitHub could not be reached or is limiting the server's
+            requests, or the platform's rollout status service could not be reached or
             could not answer for the cluster, so the progress is not known for
             now, or the Publish failed and the issue that tells the Developer
             is not written yet (P5). The Editor asks again later. An answer
@@ -541,7 +547,9 @@ components:
   responses:
     NoSession:
       description: |
-        No session, or an expired one. The Client logs in again (A3).
+        No session, or one that no longer counts: it expired, the Client was
+        logged out everywhere, or an earlier version of the server wrote it.
+        The Client logs in again (A3).
       content:
         text/plain:
           schema:
@@ -551,6 +559,35 @@ components:
         The request's `Origin` is not one of the Site's own, it is a `POST`
         without an `Origin`, or it is a `GET` without an `Origin` whose
         `Sec-Fetch-Site` says it comes from another origin (A4).
+      content:
+        text/plain:
+          schema:
+            $ref: '#/components/schemas/Message'
+    Refused:
+      description: |
+        The request comes from another origin, as in `ForeignOrigin`, or the
+        Client may not do what it asks for. Viewing the Site covers a Publish's
+        progress, editing it the Editor's start, and publishing takes a
+        Permission of its own besides the one to edit. The session stays, since
+        access can come back. Nothing was committed.
+
+        A refusal's message ends with its reason's code in brackets, the first
+        that applies of:
+
+        - `paused`: a pause is all that stops the Client.
+        - `permission_denied`: they have access to the Site, but not for this.
+          Also a Publish that writes a kind of Field no Permission covers.
+        - `expired`: their access ended on its date.
+        - `no_access`: they have none: it was removed or never given, or the
+          Site or the Organization is closed.
+      content:
+        text/plain:
+          schema:
+            $ref: '#/components/schemas/Message'
+    AccessUnknown:
+      description: |
+        Edity's database could not be reached, so whether the Client may do it
+        is not known for now. The session stays.
       content:
         text/plain:
           schema:
@@ -576,7 +613,7 @@ components:
       additionalProperties: false
       properties:
         name:
-          description: The Client's name in Zitadel.
+          description: The Client's name, as Zitadel had it when they last logged in.
           type: string
         locale:
           description: |

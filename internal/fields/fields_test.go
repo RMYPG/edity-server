@@ -164,6 +164,48 @@ const page = `{
   }
 }`
 
+func TestKindsOfListsEveryKindAChangeCanWrite(t *testing.T) {
+	const text = `{"type": "string"}`
+	list := func(items string) string { return `{"type": "array", "items": ` + items + `}` }
+	item := func(properties string) string {
+		return `{"type": "object", "additionalProperties": false, "properties": {` + properties + `}}`
+	}
+	for name, c := range map[string]struct {
+		schema string
+		want   []fields.Kind
+	}{
+		"text":                     {text, []fields.Kind{fields.Field}},
+		"a number":                 {`{"type": "integer"}`, []fields.Kind{fields.Field}},
+		"a List of text":           {list(text), []fields.Kind{fields.Field, fields.List}},
+		"a List of Items":          {list(item(`"name": ` + text + `, "price": {"type": "number"}`)), []fields.Kind{fields.Field, fields.List}},
+		"a List of Lists":          {list(item(`"features": ` + list(text))), []fields.Kind{fields.Field, fields.List}},
+		"a group":                  {item(`"name": ` + text), []fields.Kind{fields.NotEditable}},
+		"a switch":                 {`{"type": "boolean"}`, []fields.Kind{fields.NotEditable}},
+		"a List of switches":       {list(`{"type": "boolean"}`), []fields.Kind{fields.NotEditable, fields.List}},
+		"a switch in an Item":      {list(item(`"name": ` + text + `, "shown": {"type": "boolean"}`)), []fields.Kind{fields.NotEditable, fields.Field, fields.List}},
+		"a switch deep in an Item": {list(item(`"rows": ` + list(item(`"more": `+item(`"shown": {"type": "boolean"}`))))), []fields.Kind{fields.NotEditable, fields.List}},
+		"Items of two types":       {list(`{"type": ["string", "null"]}`), []fields.Kind{fields.NotEditable, fields.List}},
+		"Items of any type":        {`{"type": "array"}`, []fields.Kind{fields.NotEditable, fields.List}},
+		"Items by position":        {`{"type": "array", "prefixItems": [{"type": "boolean"}], "items": ` + text + `}`, []fields.Kind{fields.NotEditable, fields.Field, fields.List}},
+		"Items with other keys":    {list(`{"type": "object", "properties": {"name": ` + text + `}}`), []fields.Kind{fields.NotEditable, fields.Field, fields.List}},
+		"Items with patterned keys": {
+			list(`{"type": "object", "additionalProperties": false, "patternProperties": {"^x": {"type": "boolean"}}, "properties": {"name": ` + text + `}}`),
+			[]fields.Kind{fields.NotEditable, fields.Field, fields.List},
+		},
+	} {
+		defs, err := fields.Compile([]byte(item(`"it": ` + c.schema)))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := defs.KindsOf("it"); !slices.Equal(got, c.want) {
+			t.Errorf("%s: KindsOf = %v, want %v", name, got, c.want)
+		}
+		if got := defs.KindsOf("other"); !slices.Equal(got, []fields.Kind{fields.NotEditable}) {
+			t.Errorf("%s: KindsOf a path that names nothing = %v", name, got)
+		}
+	}
+}
+
 func TestKindOf(t *testing.T) {
 	defs, err := fields.Compile([]byte(page))
 	if err != nil {

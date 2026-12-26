@@ -202,6 +202,9 @@ func change(t *testing.T, path, before, after string) Change {
 
 var ana = Client{Name: "Ana García"}
 
+// anyone may publish anything.
+func anyone(context.Context, []fields.Kind) error { return nil }
+
 func TestAPublishCommitsTheChangesAndAPatchBumpOnHead(t *testing.T) {
 	repo := newRepo(t, sandboxFiles(t))
 	head := repo.head
@@ -213,7 +216,7 @@ func TestAPublishCommitsTheChangesAndAPatchBumpOnHead(t *testing.T) {
 			`["Punción seca", "Suelo pélvico"]`),
 	}}
 
-	published, err := publisherFor(repo).Publish(t.Context(), sandbox, draft, ana)
+	published, err := publisherFor(repo).Publish(t.Context(), sandbox, draft, ana, anyone)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,7 +273,7 @@ func TestAChangeWhoseStoredValueMovedIsAConflictAndTheRestMerge(t *testing.T) {
 		// The List's Items are not the ones the Client reordered.
 		change(t, "plans.0.features", `["Una sesión al mes"]`, `["Dos sesiones al mes"]`),
 	}}
-	published, err := publisherFor(repo).Publish(t.Context(), sandbox, draft, ana)
+	published, err := publisherFor(repo).Publish(t.Context(), sandbox, draft, ana, anyone)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,7 +295,7 @@ func TestAPublishInWhichEveryChangeIsAConflictCommitsNothing(t *testing.T) {
 		change(t, "hero.cta", `"Pide tu cita"`, `"Ven a vernos"`),
 		change(t, "stats.patients", `12000`, `13000`),
 	}}
-	_, err := publisherFor(repo).Publish(t.Context(), sandbox, draft, ana)
+	_, err := publisherFor(repo).Publish(t.Context(), sandbox, draft, ana, anyone)
 	var conflicts *ConflictsError
 	if !errors.As(err, &conflicts) || !slices.Equal(conflicts.Paths, []string{"hero.cta", "stats.patients"}) {
 		t.Errorf("Publish: %v, want both Conflicts", err)
@@ -311,7 +314,7 @@ func TestAChangeAlreadyPublishedIsNoConflictAndCommitsNothing(t *testing.T) {
 		change(t, "hero.cta", `"Pide tu cita"`, `"Reserva tu cita"`),
 		change(t, "stats.patients", `12000`, `13000`),
 	}}
-	published, err := publisherFor(repo).Publish(t.Context(), sandbox, draft, ana)
+	published, err := publisherFor(repo).Publish(t.Context(), sandbox, draft, ana, anyone)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -327,7 +330,7 @@ func TestAChangeAlreadyPublishedIsNoConflictAndCommitsNothing(t *testing.T) {
 	_, err = publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: []Change{
 		change(t, "hero.cta", `"Pide tu cita"`, `"Reserva tu cita"`),
 		change(t, "stats.patients", `12000`, `13000`),
-	}}, ana)
+	}}, ana, anyone)
 	var conflicts *ConflictsError
 	if !errors.As(err, &conflicts) || !slices.Equal(conflicts.Paths, []string{"stats.patients"}) || repo.head != head {
 		t.Errorf("Publish: %v, want stats.patients alone as a Conflict, and no commit", err)
@@ -342,24 +345,24 @@ func TestADraftAlreadyPublishedIsAnsweredWithThePagesLastPublish(t *testing.T) {
 		change(t, "visit.price", `35`, `40`),
 		change(t, "services", `["Fisioterapia deportiva", "Suelo pélvico", "Punción seca", "Rehabilitación tras cirugía 🦴"]`, `["Punción seca", "Suelo pélvico"]`),
 	}}
-	first, err := publisherFor(repo).Publish(t.Context(), sandbox, draft, ana)
+	first, err := publisherFor(repo).Publish(t.Context(), sandbox, draft, ana, anyone)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// A Developer's commit that does not touch the page.
 	repo.push(map[string]string{"README.md": "# Fisio Sandbox"})
 
-	again, err := publisherFor(repo).Publish(t.Context(), sandbox, draft, ana)
+	again, err := publisherFor(repo).Publish(t.Context(), sandbox, draft, ana, anyone)
 	if err != nil || again.SHA != first.SHA || again.Version != (release.Version{1, 0, 1}) || again.Conflicts != nil || repo.made != 1 {
 		t.Errorf("Publish again = %+v, %v, made %d, want the first Publish %s at 1.0.1 and no commit", again, err, repo.made, first.SHA)
 	}
 
 	// Published again after a later Publish of the page, it is that one.
-	later, err := publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: []Change{change(t, "stats.patients", `12500`, `13000`)}}, ana)
+	later, err := publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: []Change{change(t, "stats.patients", `12500`, `13000`)}}, ana, anyone)
 	if err != nil {
 		t.Fatal(err)
 	}
-	again, err = publisherFor(repo).Publish(t.Context(), sandbox, draft, ana)
+	again, err = publisherFor(repo).Publish(t.Context(), sandbox, draft, ana, anyone)
 	if err != nil || again.SHA != later.SHA || again.Version != (release.Version{1, 0, 2}) || repo.made != 2 {
 		t.Errorf("Publish again = %+v, %v, made %d, want the later Publish %s at 1.0.2", again, err, repo.made, later.SHA)
 	}
@@ -372,7 +375,7 @@ func TestADraftAlreadyPublishedWithNoPublishOfThePage(t *testing.T) {
 	head := repo.head
 	_, err := publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: []Change{
 		change(t, "hero.cta", `"Pide tu cita"`, `"Reserva tu cita"`),
-	}}, ana)
+	}}, ana, anyone)
 	var conflicts *ConflictsError
 	if !errors.As(err, &conflicts) || !slices.Equal(conflicts.Paths, []string{"hero.cta"}) || repo.head != head {
 		t.Errorf("Publish: %v, want hero.cta as a Conflict, and no commit", err)
@@ -381,7 +384,7 @@ func TestADraftAlreadyPublishedWithNoPublishOfThePage(t *testing.T) {
 	// Before and after alike, the Change merges.
 	published, err := publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: []Change{
 		change(t, "hero.cta", `"Reserva tu cita"`, `"Reserva tu cita"`),
-	}}, ana)
+	}}, ana, anyone)
 	if err != nil || repo.made != 1 || published.SHA != repo.head {
 		t.Errorf("Publish = %+v, %v, made %d, want one commit", published, err, repo.made)
 	}
@@ -421,7 +424,7 @@ func TestAPublishThatBreaksALimitCommitsNothing(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			repo := newRepo(t, sandboxFiles(t))
 			head := repo.head
-			_, err := publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: c.changes}, ana)
+			_, err := publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: c.changes}, ana, anyone)
 			var violations *ViolationsError
 			if !errors.As(err, &violations) || !slices.Equal(violations.Violations, c.want) {
 				t.Errorf("Publish: %v, want violations %v", err, c.want)
@@ -439,7 +442,7 @@ func TestContentNoChangeTouchedMustPassTheFieldDefinitionsToo(t *testing.T) {
 	files := sandboxFiles(t)
 	files["src/content/home.json"] = strings.Replace(files["src/content/home.json"], `"Llámanos"`, `"Llámanos al 600 000 000 o escríbenos"`, 1)
 	repo := newRepo(t, files)
-	_, err := publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: []Change{change(t, "visit.price", `35`, `36`)}}, ana)
+	_, err := publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: []Change{change(t, "visit.price", `35`, `36`)}}, ana, anyone)
 	var violations *ViolationsError
 	if !errors.As(err, &violations) || !slices.Equal(violations.Violations, []fields.Violation{{Path: "contact.call", Limit: fields.MaxChars}}) {
 		t.Errorf("Publish: %v, want contact.call's maxChars", err)
@@ -451,7 +454,7 @@ func TestAPageWithNoContentHasNoFields(t *testing.T) {
 		files := sandboxFiles(t)
 		delete(files, missing)
 		repo := newRepo(t, files)
-		_, err := publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: []Change{change(t, "visit.price", `35`, `36`)}}, ana)
+		_, err := publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: []Change{change(t, "visit.price", `35`, `36`)}}, ana, anyone)
 		var violations *ViolationsError
 		if !errors.As(err, &violations) || !slices.Equal(violations.Violations, []fields.Violation{{Path: "visit.price", Limit: fields.Unknown}}) {
 			t.Errorf("without %s: %v, want visit.price unknown", missing, err)
@@ -474,7 +477,7 @@ func TestARepositoryThatCantBePublishedAsItIs(t *testing.T) {
 		files := sandboxFiles(t)
 		breakIt(files)
 		repo := newRepo(t, files)
-		_, err := publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: []Change{change(t, "visit.price", `35`, `36`)}}, ana)
+		_, err := publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: []Change{change(t, "visit.price", `35`, `36`)}}, ana, anyone)
 		var broken *BrokenError
 		if !errors.As(err, &broken) {
 			t.Errorf("with %s: %v, want a BrokenError", name, err)
@@ -500,7 +503,7 @@ func TestWhenMainMovesThePublishStartsOverOnTheNewHead(t *testing.T) {
 		change(t, "hero.cta", `"Reserva tu cita"`, `"Ven a vernos"`),
 		change(t, "visit.price", `35`, `40`),
 	}}
-	published, err := publisherFor(repo).Publish(t.Context(), sandbox, draft, ana)
+	published, err := publisherFor(repo).Publish(t.Context(), sandbox, draft, ana, anyone)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -519,7 +522,7 @@ func TestWhenMainMovesThePublishStartsOverOnTheNewHead(t *testing.T) {
 func TestAPublishGivesUpWhenMainKeepsMoving(t *testing.T) {
 	repo := newRepo(t, sandboxFiles(t))
 	repo.beforeCommit = func(r *fakeRepo) { r.push(map[string]string{"README.md": r.head}) }
-	_, err := publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: []Change{change(t, "visit.price", `35`, `40`)}}, ana)
+	_, err := publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: []Change{change(t, "visit.price", `35`, `40`)}}, ana, anyone)
 	if !errors.Is(err, ErrBusy) {
 		t.Errorf("Publish: %v, want ErrBusy", err)
 	}
@@ -533,7 +536,7 @@ func TestAStaleAnswerOnAnUnmovedHeadIsRetried(t *testing.T) {
 	repo := newRepo(t, sandboxFiles(t))
 	head := repo.head
 	repo.answers = []answer{{err: github.ErrStale}}
-	published, err := publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: []Change{change(t, "visit.price", `35`, `40`)}}, ana)
+	published, err := publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: []Change{change(t, "visit.price", `35`, `40`)}}, ana, anyone)
 	if err != nil || repo.made != 1 || repo.commits[published.SHA].parent != head {
 		t.Errorf("Publish = %+v, %v, made %d, want one commit on %s", published, err, repo.made, head)
 	}
@@ -542,7 +545,7 @@ func TestAStaleAnswerOnAnUnmovedHeadIsRetried(t *testing.T) {
 func TestACommitGitHubMadeWithoutTellingIsFoundAndNotMadeAgain(t *testing.T) {
 	repo := newRepo(t, sandboxFiles(t))
 	repo.answers = []answer{{landed: true, err: github.ErrUncertain}}
-	published, err := publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: []Change{change(t, "visit.price", `35`, `40`)}}, ana)
+	published, err := publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: []Change{change(t, "visit.price", `35`, `40`)}}, ana, anyone)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -565,7 +568,7 @@ func TestACommitGitHubMadeWithoutTellingUnderAnotherIsFound(t *testing.T) {
 		repo.push(map[string]string{"README.md": "# Fisio Sandbox"})
 		return nil
 	}
-	published, err := p.Publish(t.Context(), sandbox, Draft{Page: "home", Changes: []Change{change(t, "visit.price", `35`, `40`)}}, ana)
+	published, err := p.Publish(t.Context(), sandbox, Draft{Page: "home", Changes: []Change{change(t, "visit.price", `35`, `40`)}}, ana, anyone)
 	if err != nil || repo.made != 1 || published.SHA != landed || published.Version != (release.Version{1, 0, 1}) {
 		t.Errorf("Publish = %+v, %v, made %d, want the commit that landed, %s, at 1.0.1", published, err, repo.made, landed)
 	}
@@ -574,7 +577,7 @@ func TestACommitGitHubMadeWithoutTellingUnderAnotherIsFound(t *testing.T) {
 func TestACommitGitHubDidNotMakeIsMadeOnce(t *testing.T) {
 	repo := newRepo(t, sandboxFiles(t))
 	repo.answers = []answer{{err: github.ErrUncertain}}
-	published, err := publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: []Change{change(t, "visit.price", `35`, `40`)}}, ana)
+	published, err := publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: []Change{change(t, "visit.price", `35`, `40`)}}, ana, anyone)
 	if err != nil || repo.made != 1 || published.SHA != repo.head {
 		t.Errorf("Publish = %+v, %v, made %d", published, err, repo.made)
 	}
@@ -584,7 +587,7 @@ func TestAnErrorFromGitHubCommitsNothing(t *testing.T) {
 	repo := newRepo(t, sandboxFiles(t))
 	failed := &github.Error{Call: "createCommitOnBranch", Status: 200, Message: "Resource not accessible by integration"}
 	repo.answers = []answer{{err: failed}}
-	_, err := publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: []Change{change(t, "visit.price", `35`, `40`)}}, ana)
+	_, err := publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: []Change{change(t, "visit.price", `35`, `40`)}}, ana, anyone)
 	if !errors.Is(err, failed) || repo.made != 0 {
 		t.Errorf("Publish: %v, made %d, want GitHub's error and no commit", err, repo.made)
 	}
@@ -625,7 +628,7 @@ func TestTheTrailerIsOnOneLine(t *testing.T) {
 		}
 	}
 	repo := newRepo(t, sandboxFiles(t))
-	if _, err := publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: []Change{change(t, "visit.price", `35`, `40`)}}, Client{Name: "\n"}); err == nil {
+	if _, err := publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: []Change{change(t, "visit.price", `35`, `40`)}}, Client{Name: "\n"}, anyone); err == nil {
 		t.Error("published for a Client with no name")
 	}
 }
@@ -677,4 +680,112 @@ func TestBumpPatchChangesTheVersionAlone(t *testing.T) {
 			t.Errorf("bumpPatch(%s) passed", broken)
 		}
 	}
+}
+
+// asked records what a Publish asks to be authorized, and answers with err.
+type asked struct {
+	kinds [][]fields.Kind
+	err   error
+}
+
+func (a *asked) authorize(_ context.Context, kinds []fields.Kind) error {
+	a.kinds = append(a.kinds, kinds)
+	return a.err
+}
+
+func (a *asked) want(t *testing.T, want ...[]fields.Kind) {
+	t.Helper()
+	if !slices.EqualFunc(a.kinds, want, slices.Equal) {
+		t.Errorf("asked about the kinds %v, want %v", a.kinds, want)
+	}
+}
+
+func TestAPublishIsAuthorizedForTheKindsItsChangesWrite(t *testing.T) {
+	price := change(t, "visit.price", `35`, `40`)
+	services := change(t, "services",
+		`["Fisioterapia deportiva", "Suelo pélvico", "Punción seca", "Rehabilitación tras cirugía 🦴"]`, `["Suelo pélvico"]`)
+	stale := change(t, "services", `[]`, `["Suelo pélvico"]`)
+	for name, c := range map[string]struct {
+		changes []Change
+		want    []fields.Kind
+	}{
+		"a Field":              {[]Change{price}, []fields.Kind{fields.Field}},
+		"a List":               {[]Change{services}, []fields.Kind{fields.Field, fields.List}},
+		"a Field and Conflict": {[]Change{price, stale}, []fields.Kind{fields.Field, fields.List}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			repo := newRepo(t, sandboxFiles(t))
+			refuses := &asked{err: errors.New("no")}
+			if _, err := publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: c.changes}, ana, refuses.authorize); !errors.Is(err, refuses.err) {
+				t.Errorf("refused: got %v, want the refusal", err)
+			}
+			refuses.want(t, c.want)
+			if repo.made != 0 {
+				t.Errorf("made %d commits, want none", repo.made)
+			}
+
+			allows := &asked{}
+			if _, err := publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: c.changes}, ana, allows.authorize); err != nil {
+				t.Errorf("allowed: %v", err)
+			}
+			allows.want(t, c.want)
+		})
+	}
+}
+
+func TestAPublishThatAnswersWithAnotherIsAuthorizedToo(t *testing.T) {
+	repo := newRepo(t, sandboxFiles(t))
+	draft := Draft{Page: "home", Changes: []Change{change(t, "visit.price", `35`, `40`)}}
+	if _, err := publisherFor(repo).Publish(t.Context(), sandbox, draft, ana, anyone); err != nil {
+		t.Fatal(err)
+	}
+	refuses := &asked{err: errors.New("no")}
+	if _, err := publisherFor(repo).Publish(t.Context(), sandbox, draft, ana, refuses.authorize); !errors.Is(err, refuses.err) {
+		t.Errorf("got %v, want the refusal", err)
+	}
+}
+
+func TestAPublishUnderWayGoesOnWhateverIsRefusedLater(t *testing.T) {
+	repo := newRepo(t, sandboxFiles(t))
+	who := &asked{}
+	// Main moves twice, and access is gone from the first commit on.
+	moves := 2
+	repo.beforeCommit = func(r *fakeRepo) {
+		who.err = errors.New("no")
+		if moves > 0 {
+			moves--
+			r.push(map[string]string{"README.md": fmt.Sprint(moves)})
+		}
+	}
+
+	_, err := publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: []Change{change(t, "visit.price", `35`, `40`)}}, ana, who.authorize)
+
+	if err != nil || repo.made != 1 {
+		t.Errorf("Publish = %v after %d commits, want it to finish", err, repo.made)
+	}
+	who.want(t, []fields.Kind{fields.Field})
+}
+
+func TestAPublishStartedOverAsksAboutAKindItWasNotAuthorizedFor(t *testing.T) {
+	const (
+		text = `{"$schema": "https://github.com/RMYPG/edity/contracts/v1/schema", "type": "object", "additionalProperties": false,
+			"properties": {"rows": {"type": "array", "items": {"type": "string"}}}}`
+		switches = `{"$schema": "https://github.com/RMYPG/edity/contracts/v1/schema", "type": "object", "additionalProperties": false,
+			"properties": {"rows": {"type": "array", "items": {"type": ["string", "boolean"]}}}}`
+	)
+	files := sandboxFiles(t)
+	files["src/content/home.json"], files["src/content/home.schema.json"] = `{"rows": ["a"]}`, text
+	repo := newRepo(t, files)
+	who := &asked{}
+	repo.beforeCommit = func(r *fakeRepo) {
+		who.err = errors.New("no")
+		r.push(map[string]string{"src/content/home.schema.json": switches})
+	}
+
+	_, err := publisherFor(repo).Publish(t.Context(), sandbox, Draft{Page: "home", Changes: []Change{change(t, "rows", `["a"]`, `["b"]`)}}, ana, who.authorize)
+
+	if !errors.Is(err, who.err) || repo.made != 0 {
+		t.Errorf("Publish = %v after %d commits, want the refusal and none", err, repo.made)
+	}
+	who.want(t, []fields.Kind{fields.Field, fields.List}, []fields.Kind{fields.NotEditable, fields.List})
 }
