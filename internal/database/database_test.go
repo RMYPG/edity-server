@@ -142,40 +142,79 @@ func TestOnlyTheOwnerMigrates(t *testing.T) {
 	}
 }
 
-// The operator that creates the database lets nobody but its owner connect.
+// The operator that creates the database takes from everyone the right to
+// connect, and gives it to the role of its metrics alone.
 func TestTheMigrationsLetTheServerAndTheCommandsConnect(t *testing.T) {
 	db := postgrestest.New(t)
-	connect := func(role string) error {
-		conn, err := pgx.Connect(t.Context(), db.URL(role))
-		if err != nil {
-			return err
+	admin := db.Connect(t, postgrestest.Superuser)
+	exec(t, admin, `CREATE ROLE metrics LOGIN; CREATE ROLE stranger LOGIN;
+		DO $$ BEGIN EXECUTE format('GRANT CONNECT ON DATABASE %I TO metrics', current_database()); END $$`)
+	defer exec(t, admin, "DROP OWNED BY metrics; DROP ROLE metrics, stranger")
+	mayConnect := func(when string, want map[string]bool) {
+		t.Helper()
+		for role, may := range want {
+			conn, err := pgx.Connect(t.Context(), db.URL(role))
+			if err == nil {
+				err = conn.Close(t.Context())
+			}
+			var refused *pgconn.PgError
+			if may && err != nil || !may && (!errors.As(err, &refused) || refused.Code != "42501") {
+				t.Errorf("%s, as %s: got %v, want it to connect: %v", when, role, err, may)
+			}
 		}
-		return conn.Close(t.Context())
 	}
-	roles := []string{database.Runtime, database.Command}
-	for _, role := range roles {
-		var refused *pgconn.PgError
-		if err := connect(role); !errors.As(err, &refused) || refused.Code != "42501" {
-			t.Errorf("before the migrations, as %s: got %v, want permission denied", role, err)
-		}
+	rights := func() []string {
+		return list(t, admin, `SELECT format('%s %s %s', coalesce(rolname, 'PUBLIC'), privilege_type, is_grantable)
+			FROM pg_database, aclexplode(datacl) LEFT JOIN pg_roles r ON r.oid = grantee
+			WHERE datname = current_database() AND grantee <> datdba`)
 	}
-	owner := db.Connect(t, database.Owner)
+	before := []string{"PUBLIC TEMPORARY f", "metrics CONNECT f"}
 
-	if _, err := database.Migrate(t.Context(), owner); err != nil {
+	// A database of the image before the one that lets them connect.
+	files := fstest.MapFS{}
+	for _, name := range released[:2] {
+		path := "migrations/" + name + ".sql"
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[path] = &fstest.MapFile{Data: data}
+	}
+	if _, err := database.MigrateFiles(t.Context(), db.Connect(t, database.Owner), files); err != nil {
 		t.Fatal(err)
 	}
-
-	for _, role := range roles {
-		if err := connect(role); err != nil {
-			t.Errorf("after them, as %s: %v", role, err)
-		}
+	mayConnect("before", map[string]bool{
+		database.Owner: true, database.Runtime: false, database.Command: false, "metrics": true, "stranger": false})
+	if got := rights(); !slices.Equal(got, before) {
+		t.Errorf("before, the rights on the database are %q, want %q", got, before)
 	}
-	// Those two, and not everyone.
-	rights := list(t, owner, `SELECT format('%s %s %s', coalesce(rolname, 'PUBLIC'), privilege_type, is_grantable)
-		FROM pg_database, aclexplode(datacl) LEFT JOIN pg_roles r ON r.oid = grantee
-		WHERE datname = current_database() AND grantee <> datdba`)
-	if want := []string{"PUBLIC TEMPORARY f", "edity_command CONNECT f", "edity_runtime CONNECT f"}; !slices.Equal(rights, want) {
-		t.Errorf("the rights on the database are %q, want %q", rights, want)
+
+	if applied, err := database.Migrate(t.Context(), db.Connect(t, database.Owner)); err != nil || !slices.Equal(applied, released[2:]) {
+		t.Fatalf("applied %q, %v, want %q", applied, err, released[2:])
+	}
+
+	mayConnect("after", map[string]bool{
+		database.Owner: true, database.Runtime: true, database.Command: true, "metrics": true, "stranger": false})
+	after := []string{before[0], "edity_command CONNECT f", "edity_runtime CONNECT f", before[1]}
+	if got := rights(); !slices.Equal(got, after) {
+		t.Errorf("after, the rights on the database are %q, want %q", got, after)
+	}
+}
+
+// PostgreSQL only warns about a right that isn't there to give, and a migration
+// recorded as applied never runs again.
+func TestMigrateFailsWhereItCantLetTheOthersConnect(t *testing.T) {
+	db := postgrestest.New(t)
+	admin := db.Connect(t, postgrestest.Superuser)
+	exec(t, admin, `DO $$ BEGIN
+		EXECUTE format('ALTER DATABASE %I OWNER TO postgres', current_database());
+		EXECUTE format('GRANT CONNECT ON DATABASE %I TO edity_owner', current_database());
+	END $$; GRANT CREATE ON SCHEMA public TO edity_owner`)
+
+	applied, err := database.Migrate(t.Context(), db.Connect(t, database.Owner))
+
+	if !slices.Equal(applied, released[:2]) || err == nil || !strings.Contains(err.Error(), "has to own the database") {
+		t.Errorf("applied %q, %v, want %q and a refusal", applied, err, released[:2])
 	}
 }
 
