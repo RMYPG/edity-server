@@ -266,8 +266,12 @@ ORDER BY slug, site_id, organization_id, member_id`
 func (a *Access) paths(ctx context.Context, actor Actor, site *uuid.UUID) ([]path, error) {
 	ctx, cancel := context.WithTimeout(ctx, a.timeout)
 	defer cancel()
+	return readPaths(ctx, a.db, actor.ID, site)
+}
+
+func readPaths(ctx context.Context, db querier, actor uuid.UUID, site *uuid.UUID) ([]path, error) {
 	// Query's own error comes back from CollectRows.
-	rows, _ := a.db.Query(ctx, pathsQuery, actor.ID, site)
+	rows, _ := db.Query(ctx, pathsQuery, actor, site)
 	paths, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (path, error) {
 		var p path
 		err := row.Scan(&p.organization, &p.member, &p.site, &p.slug, &p.paused, &p.live, &p.ended)
