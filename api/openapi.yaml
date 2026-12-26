@@ -476,9 +476,9 @@ paths:
         '503':
           description: |
             The Publish did not go through for now: Edity's database could not
-            say whether the Client may publish, GitHub could not
-            be reached or is limiting the server's requests, or `main` kept
-            moving while the server committed. The session stays, and the
+            say whether the Client may publish, or could not record the
+            attempt, GitHub could not be reached or is limiting the server's
+            requests, or `main` kept moving while the server committed. The session stays, and the
             Client can publish again later. Nothing was committed, with one
             exception: when GitHub did not tell whether it made the commit,
             the commit may be on `main`. Publishing the same Draft again
