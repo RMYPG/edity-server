@@ -144,10 +144,10 @@ func TestTheSessionTellsWhatTheyMayDo(t *testing.T) {
 			lt.collaborate(access.View, access.Edit, access.Publish)
 			lt.exec("UPDATE organization SET paused_at = now() WHERE id = $1", lt.fisioindoor.OrganizationID)
 		}, 200, `{` + who + `,"permissions":["view","edit"],"reason":"paused"}`},
-		"view":             {func(lt *loginTest) { lt.permit(access.View) }, 403, `{"reason":"permission_denied"}`},
-		"view and publish": {func(lt *loginTest) { lt.permit(access.View, access.Publish) }, 403, `{"reason":"permission_denied"}`},
-		"the Site paused":  {func(lt *loginTest) { lt.exec("UPDATE site SET paused_at = now()") }, 403, `{"reason":"paused"}`},
-		"nothing":          {func(lt *loginTest) { lt.permit() }, 403, `{"reason":"no_access"}`},
+		"view":             {func(lt *loginTest) { lt.permit(access.View) }, 403, `{"reason":"permission_denied","locale":"es"}`},
+		"view and publish": {func(lt *loginTest) { lt.permit(access.View, access.Publish) }, 403, `{"reason":"permission_denied","locale":"es"}`},
+		"the Site paused":  {func(lt *loginTest) { lt.exec("UPDATE site SET paused_at = now()") }, 403, `{"reason":"paused","locale":"es"}`},
+		"nothing":          {func(lt *loginTest) { lt.permit() }, 403, `{"reason":"no_access","locale":"es"}`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			lt := newLoginTest(t)

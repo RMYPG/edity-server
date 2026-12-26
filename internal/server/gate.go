@@ -109,7 +109,7 @@ func (e *deniedError) Unwrap() error { return e.err }
 func (g gate) refuse(w http.ResponseWriter, r *http.Request, s site.Site, why error) {
 	var denied *deniedError
 	if errors.As(why, &denied) && denied.err == nil {
-		g.logger.LogAttrs(r.Context(), slog.LevelInfo, "access refused", slog.String("site", s.ID), slog.String("reason", string(denied.reason)))
+		g.logRefused(r, s, denied.reason)
 		writeJSON(w, http.StatusForbidden, struct {
 			Reason access.Reason `json:"reason"`
 		}{denied.reason})
@@ -117,4 +117,8 @@ func (g gate) refuse(w http.ResponseWriter, r *http.Request, s site.Site, why er
 	}
 	g.logger.LogAttrs(r.Context(), slog.LevelError, "access check failed", slog.String("site", s.ID), slog.String("error", why.Error()))
 	http.Error(w, "Whether you may do this can't be told for now: try again later.", http.StatusServiceUnavailable)
+}
+
+func (g gate) logRefused(r *http.Request, s site.Site, reason access.Reason) {
+	g.logger.LogAttrs(r.Context(), slog.LevelInfo, "access refused", slog.String("site", s.ID), slog.String("reason", string(reason)))
 }
