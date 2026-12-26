@@ -1,5 +1,6 @@
--- PostgreSQL lets every role connect to a new database. CloudNativePG takes
--- that away when it creates one, and leaves it to the owner to say who may.
+-- PostgreSQL lets every role connect to a new database. CloudNativePG,
+-- from 1.31 on, takes that away when it creates one, and leaves it to the owner
+-- to say who may.
 -- The database's name is the platform's to choose.
 
 DO $$

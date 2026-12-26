@@ -92,7 +92,7 @@ func (s *server) create(t testing.TB, template string) *Database {
 func (s *server) createDatabase(name, template string) error {
 	rights := fmt.Sprintf("REVOKE CONNECT ON DATABASE %s FROM PUBLIC", quoted(name))
 	if template != "template0" {
-		// PostgreSQL copies all of a database but its own rights.
+		// PostgreSQL leaves a database's own rights out of a copy.
 		rights = fmt.Sprintf(`UPDATE pg_database SET datacl = (SELECT datacl FROM pg_database WHERE datname = '%s')
 			WHERE datname = '%s'`, template, name)
 	}
