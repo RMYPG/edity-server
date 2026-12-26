@@ -55,7 +55,7 @@ func progressServer(t *testing.T, sessions server.Sessions, tracker server.Track
 		t.Fatal(err)
 	}
 	return apitest.Handler(t, server.New(sites, slog.New(slog.NewJSONHandler(io.Discard, nil)), server.Services{
-		Sessions: sessions, Tracker: tracker,
+		Sessions: sessions, Access: everyone{}, Tracker: tracker,
 	}))
 }
 

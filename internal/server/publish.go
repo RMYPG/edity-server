@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/RMYPG/edity-server/internal/access"
 	"github.com/RMYPG/edity-server/internal/content"
 	"github.com/RMYPG/edity-server/internal/fields"
 	"github.com/RMYPG/edity-server/internal/github"
@@ -25,41 +26,9 @@ import (
 	"github.com/RMYPG/edity-server/internal/site"
 )
 
-// Sessions tells which Client a request's session is for, and whether that
-// Client still holds the Site's role, which a session can outlive. There is
-// no Sessions without the check, so no server can skip it. *login.Zitadel is
-// one.
-type Sessions interface {
-	// Client returns the Client of the session r carries for s, and false
-	// when r carries none, or an expired one.
-	Client(r *http.Request, s site.Site) (publish.Client, bool)
-	// HoldsRole asks whether c still holds s's role. Its error means that it
-	// could not tell.
-	HoldsRole(ctx context.Context, s site.Site, c publish.Client) (bool, error)
-	// Logout clears the session's cookies.
-	Logout(w http.ResponseWriter, r *http.Request)
-}
-
-// NoSessions is Sessions for a server no Client can log in to: no request
-// has a session.
-type NoSessions struct{}
-
-// Client returns false.
-func (NoSessions) Client(*http.Request, site.Site) (publish.Client, bool) {
-	return publish.Client{}, false
-}
-
-// HoldsRole returns false: with no session, there is no one to hold a role.
-func (NoSessions) HoldsRole(context.Context, site.Site, publish.Client) (bool, error) {
-	return false, nil
-}
-
-// Logout does nothing: there is no session to end.
-func (NoSessions) Logout(http.ResponseWriter, *http.Request) {}
-
 // A Publisher publishes a Draft on a Site. *publish.Publisher is one.
 type Publisher interface {
-	Publish(ctx context.Context, s site.Site, d publish.Draft, client publish.Client) (publish.Published, error)
+	Publish(ctx context.Context, s site.Site, d publish.Draft, client publish.Client, authorize publish.Authorize) (publish.Published, error)
 }
 
 // A Reporter reports to the Developer the commits a Publish ships that are
@@ -77,10 +46,6 @@ const maxPublishBody = 1 << 20
 // way is not cut off.
 const publishTimeout = 50 * time.Second
 
-// roleCheckTimeout bounds asking Zitadel about the Client's role, within
-// publishTimeout. It covers the access token too, when one is due.
-const roleCheckTimeout = 5 * time.Second
-
 // busyRetry is how long a Client waits to publish again after main kept
 // moving under a Publish.
 const busyRetry = 10 * time.Second
@@ -90,7 +55,7 @@ const busyRetry = 10 * time.Second
 const reportTimeout = time.Minute
 
 type publishHandler struct {
-	sessions  Sessions
+	gate      gate
 	publisher Publisher
 	// reporter is nil when nothing reports what a Publish ships.
 	reporter Reporter
@@ -105,9 +70,8 @@ func (h *publishHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "The request does not come from the Site's own origin.", http.StatusForbidden)
 		return
 	}
-	client, ok := h.sessions.Client(r, s)
+	who, ok := h.gate.session(w, r, s)
 	if !ok {
-		http.Error(w, "No session: log in to publish.", http.StatusUnauthorized)
 		return
 	}
 	if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mediaType != "application/json" {
@@ -134,7 +98,15 @@ func (h *publishHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), publishTimeout)
 	defer cancel()
-	if !h.holdsRole(ctx, w, r, s, client) {
+	authorize := func(ctx context.Context, kinds []fields.Kind) error {
+		return h.gate.check(ctx, who, access.Publish, access.Changes{Site: who.Site, Kinds: kinds})
+	}
+	// What the Changes write is known only once the Site repository is read,
+	// and the Publisher asks again then. Until there is a kind of Field that
+	// takes another Permission than a text's, whoever can't publish a text can
+	// publish nothing, and is refused before they cost the Site anything.
+	if err := authorize(ctx, []fields.Kind{fields.Field}); err != nil {
+		h.gate.refuse(w, r, s, err)
 		return
 	}
 	if wait, ok := h.limit.take(s.ID); !ok {
@@ -143,7 +115,7 @@ func (h *publishHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	published, err := h.publisher.Publish(ctx, s, draft, client)
+	published, err := h.publisher.Publish(ctx, s, draft, who.Client, authorize)
 	if err != nil {
 		h.fail(w, r, s, err)
 		return
@@ -164,27 +136,6 @@ func (h *publishHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// holdsRole tells whether client still holds s's role, asking Zitadel, and
-// answers r when it does not, or when Zitadel can't say. A Publish never goes
-// through on a role that may be gone.
-func (h *publishHandler) holdsRole(ctx context.Context, w http.ResponseWriter, r *http.Request, s site.Site, client publish.Client) bool {
-	ctx, cancel := context.WithTimeout(ctx, roleCheckTimeout)
-	defer cancel()
-	held, err := h.sessions.HoldsRole(ctx, s, client)
-	if err != nil {
-		h.logger.LogAttrs(r.Context(), slog.LevelError, "role check failed", slog.String("site", s.ID), slog.String("error", err.Error()))
-		http.Error(w, "Zitadel could not be reached: publish again later.", http.StatusServiceUnavailable)
-		return false
-	}
-	if !held {
-		h.logger.LogAttrs(r.Context(), slog.LevelInfo, "session ended: the Site's role is gone", slog.String("site", s.ID))
-		h.sessions.Logout(w, r)
-		http.Error(w, "The session's Client no longer holds the Site's role: log in again.", http.StatusUnauthorized)
-		return false
-	}
-	return true
-}
-
 // report reports the Developer commits that published ships, if any.
 func (h *publishHandler) report(ctx context.Context, s site.Site, published publish.Published) {
 	ctx, cancel := context.WithTimeout(ctx, reportTimeout)
@@ -201,8 +152,12 @@ func (h *publishHandler) fail(w http.ResponseWriter, r *http.Request, s site.Sit
 		inConflict *publish.ConflictsError
 		violations *publish.ViolationsError
 		broken     *publish.BrokenError
+		denied     *deniedError
 	)
 	switch {
+	case errors.As(err, &denied):
+		h.gate.refuse(w, r, s, denied)
+		return
 	case errors.As(err, &inConflict):
 		writeJSON(w, http.StatusConflict, struct {
 			Conflicts []conflict `json:"conflicts"`

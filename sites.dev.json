@@ -4,9 +4,7 @@
       "id": "edity-sandbox",
       "hostnames": ["localhost"],
       "githubRepository": "RMYPG/edity-sandbox",
-      "locale": "en",
-      "zitadelRole": "site:edity-sandbox",
-      "zitadelOrganizationId": "1"
+      "locale": "en"
     }
   ]
 }

@@ -79,7 +79,7 @@ func TestPublishOnTheSandbox(t *testing.T) {
 
 	t.Run("a stale before commits nothing", func(t *testing.T) {
 		d := publish.Draft{Page: "home", Changes: []publish.Change{changeOf(t, "hero.cta", was+" (stale)", other)}}
-		_, err := p.Publish(ctx, sandbox, d, client)
+		_, err := p.Publish(ctx, sandbox, d, client, anyone)
 		var conflicts *publish.ConflictsError
 		if !errors.As(err, &conflicts) || !slices.Equal(conflicts.Paths, []string{"hero.cta"}) {
 			t.Errorf("Publish: %v, want hero.cta as a Conflict (409)", err)
@@ -88,7 +88,7 @@ func TestPublishOnTheSandbox(t *testing.T) {
 	})
 	t.Run("a broken Limit commits nothing", func(t *testing.T) {
 		d := publish.Draft{Page: "home", Changes: []publish.Change{changeOf(t, "hero.cta", was, strings.Repeat("Reserva ", 4))}}
-		_, err := p.Publish(ctx, sandbox, d, client)
+		_, err := p.Publish(ctx, sandbox, d, client, anyone)
 		var violations *publish.ViolationsError
 		if !errors.As(err, &violations) || !slices.Equal(violations.Violations, []fields.Violation{{Path: "hero.cta", Limit: fields.MaxChars}}) {
 			t.Errorf("Publish: %v, want hero.cta's maxChars (422)", err)
@@ -112,12 +112,15 @@ func TestPublishOnTheSandbox(t *testing.T) {
 	}
 }
 
+// anyone may publish: these checks are about GitHub.
+func anyone(context.Context, []fields.Kind) error { return nil }
+
 // publishAndRelease publishes c on top of head, checks the commit, and
 // waits for its Release. It returns the commit's sha, or "" if it failed.
 func publishAndRelease(t *testing.T, repo *github.Repo, p *publish.Publisher, s site.Site, client publish.Client, bot, head string, c publish.Change) string {
 	t.Helper()
 	ctx := t.Context()
-	published, err := p.Publish(ctx, s, publish.Draft{Page: "home", Changes: []publish.Change{c}}, client)
+	published, err := p.Publish(ctx, s, publish.Draft{Page: "home", Changes: []publish.Change{c}}, client, anyone)
 	if err != nil {
 		t.Errorf("Publish of %s: %v", c.Path, err)
 		return ""

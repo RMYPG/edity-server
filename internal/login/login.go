@@ -1,9 +1,11 @@
 // Package login logs Clients in through Zitadel, with OIDC's authorization
 // code flow and PKCE (A1), and keeps their sessions (A2).
 //
-// It stores nothing. A login under way and a session are each a cookie
-// sealed with the server's key, so a session survives a restart of the
-// server.
+// Zitadel only tells who someone is. What they may do is package access's to
+// say, from Edity's own database, at the login and again at each request.
+//
+// A login under way and a session are each a cookie sealed with the server's
+// key, so a session survives a restart of the server.
 package login
 
 import (
@@ -22,10 +24,12 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"uuid"
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
 
+	"github.com/RMYPG/edity-server/internal/access"
 	"github.com/RMYPG/edity-server/internal/publish"
 	"github.com/RMYPG/edity-server/internal/site"
 )
@@ -36,9 +40,6 @@ const (
 	attemptLifetime = 10 * time.Minute
 	// sessionLifetime is how long a session lasts (A2).
 	sessionLifetime = 30 * 24 * time.Hour
-	// roleScope, followed by a role's key, asks Zitadel to assert that role
-	// (urn:zitadel:iam:org:project:roles), however the project is set up.
-	roleScope = "urn:zitadel:iam:org:project:role:"
 	// organizationScope, followed by an organization's ID, has Zitadel admit
 	// only its people, under its own login settings. It also has userinfo name
 	// the organization of whoever logged in.
@@ -93,17 +94,32 @@ func (c cookie) with(r *http.Request, value string, maxAge int) *http.Cookie {
 // started.
 var ErrNotALogin = errors.New("not the end of a login this browser started")
 
-// ErrNoRole is a login by someone who does not have the Site's role, so is
-// not one of its Clients (A1).
-var ErrNoRole = errors.New("the person who logged in does not have the Site's role")
+// ErrUnfitName is a login by someone whose name in Zitadel can't be shown to
+// other people, or who has none.
+var ErrUnfitName = access.ErrUnfitName
 
-// ErrOtherOrganization is a login by someone of another organization than the
-// Site's, who is not one of its Clients even with its role.
-var ErrOtherOrganization = errors.New("the person who logged in is not of the Site's organization")
+// The Reasons a login is refused for before access is asked anything.
+const (
+	// WrongAccount is an account of another Zitadel organization than the one
+	// that holds Edity's people.
+	WrongAccount access.Reason = "wrong_account"
+	// EmailUnverified is an account whose email address isn't confirmed.
+	EmailUnverified access.Reason = "email_unverified"
+)
 
-// ErrNoName is a login by someone Zitadel gives no name, which every Publish
-// records in its commit.
-var ErrNoName = errors.New("the person who logged in has no name in Zitadel")
+// A RefusedError is a login by someone Zitadel knows and the Site doesn't let
+// in.
+type RefusedError struct {
+	Reason access.Reason
+	// NoSites is someone who may open no Site at all, such as everyone who logs
+	// in for the first time.
+	NoSites bool
+}
+
+func (e *RefusedError) Error() string { return "the login was refused: " + string(e.Reason) }
+
+// ErrNoSession is a request with no session, or one that no longer counts.
+var ErrNoSession = errors.New("no session")
 
 // Options are what a Zitadel needs.
 type Options struct {
@@ -113,14 +129,11 @@ type Options struct {
 	ClientID string
 	// Key seals the cookies, 32 bytes.
 	Key []byte
-	// ProjectID is the Edity project, where each Site has its role.
-	ProjectID string
-	// ServiceUser returns who the server asks Zitadel about roles as, with
-	// its key as it is now. It is called before each token exchange, since the
-	// key is replaced while the server runs. While it returns an error no role
-	// can be checked, and logins go on. Its error is logged, so it must not
-	// quote the key.
-	ServiceUser func() (ServiceUser, error)
+	// OrganizationID is the Zitadel organization that holds the accounts of
+	// Edity's people. Nobody of another one is let in.
+	OrganizationID string
+	// Access knows the People, and what each may do.
+	Access *access.Access
 	// HTTP is how the server calls Zitadel. A client with a 10-second
 	// timeout when it is nil.
 	HTTP *http.Client
@@ -132,28 +145,21 @@ type Options struct {
 // endpoints the first time it needs them, so the server starts, and serves
 // everything else, while Zitadel can't be reached.
 type Zitadel struct {
-	issuer      string
-	clientID    string
-	projectID   string
-	serviceUser func() (ServiceUser, error)
-	sealer      sealer
-	client      *http.Client
-	// api calls Zitadel as the service user. It follows no redirect, so that
-	// the service user's credentials go nowhere but to Zitadel.
-	api *http.Client
-	now func() time.Time
+	issuer         string
+	clientID       string
+	organizationID string
+	access         *access.Access
+	sealer         sealer
+	client         *http.Client
+	now            func() time.Time
 
 	providerLock lock
 	provider     *oidc.Provider
-
-	tokenLock    lock
-	token        string
-	tokenExpires time.Time
 }
 
 // A lock is a mutex whose wait ends with a context. Its holders wait on
 // Zitadel, for as long as their own contexts allow, and a sync.Mutex would
-// keep a role check queued behind them past its own deadline.
+// keep a login queued behind them past its own deadline.
 type lock chan struct{}
 
 func newLock() lock { return make(lock, 1) }
@@ -170,11 +176,11 @@ func (l lock) acquire(ctx context.Context) error {
 
 func (l lock) release() { <-l }
 
-// New returns a Zitadel. Its error says only that the key is wrong, or that
-// the project or the service user is missing: no key is ever in it.
+// New returns a Zitadel. Its error says only that the key is wrong, or what is
+// missing: no key is ever in it.
 func New(o Options) (*Zitadel, error) {
-	if o.ProjectID == "" || o.ServiceUser == nil {
-		return nil, errors.New("the Edity project or the Zitadel service user is missing")
+	if o.OrganizationID == "" || o.Access == nil {
+		return nil, errors.New("the Zitadel organization of Edity's people or the access to its database is missing")
 	}
 	block, err := aes.NewCipher(o.Key)
 	if err != nil {
@@ -185,16 +191,13 @@ func New(o Options) (*Zitadel, error) {
 		return nil, err
 	}
 	z := &Zitadel{
-		issuer: o.Issuer, clientID: o.ClientID, projectID: o.ProjectID, serviceUser: o.ServiceUser,
+		issuer: o.Issuer, clientID: o.ClientID, organizationID: o.OrganizationID, access: o.Access,
 		sealer: sealer{aead}, client: o.HTTP, now: o.Now,
-		providerLock: newLock(), tokenLock: newLock(),
+		providerLock: newLock(),
 	}
 	if z.client == nil {
 		z.client = &http.Client{Timeout: 10 * time.Second}
 	}
-	api := *z.client
-	api.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	z.api = &api
 	if z.now == nil {
 		z.now = time.Now
 	}
@@ -218,8 +221,8 @@ func (z *Zitadel) discover(ctx context.Context) (*oidc.Provider, error) {
 	return provider, nil
 }
 
-// config is the login's OAuth 2.0 flow on s, for the hostname r came to.
-func (z *Zitadel) config(provider *oidc.Provider, r *http.Request, s site.Site) *oauth2.Config {
+// config is the login's OAuth 2.0 flow, for the hostname r came to.
+func (z *Zitadel) config(provider *oidc.Provider, r *http.Request) *oauth2.Config {
 	endpoint := provider.Endpoint()
 	// The client has no secret. The default would try again another way
 	// after a refusal, with a code that works only once.
@@ -228,9 +231,7 @@ func (z *Zitadel) config(provider *oidc.Provider, r *http.Request, s site.Site) 
 		ClientID:    z.clientID,
 		Endpoint:    endpoint,
 		RedirectURL: callbackURL(r),
-		Scopes: []string{
-			oidc.ScopeOpenID, oidc.ScopeProfile, roleScope + s.ZitadelRole, organizationScope + s.ZitadelOrganizationID,
-		},
+		Scopes:      []string{oidc.ScopeOpenID, oidc.ScopeProfile, oidc.ScopeEmail, organizationScope + z.organizationID},
 	}
 }
 
@@ -267,26 +268,42 @@ func (z *Zitadel) Start(w http.ResponseWriter, r *http.Request, s site.Site) (st
 		return "", err
 	}
 	attemptCookie.set(w, r, sealed)
-	return z.config(provider, r, s).AuthCodeURL(a.State, oidc.Nonce(a.Nonce), oauth2.S256ChallengeOption(a.Verifier),
+	return z.config(provider, r).AuthCodeURL(a.State, oidc.Nonce(a.Nonce), oauth2.S256ChallengeOption(a.Verifier),
 		// Zitadel keeps its own session, which a logout here leaves alone.
 		// Without this it would log the browser back in with no credentials,
-		// and offer no other account to someone refused for lack of the role.
+		// and offer no other account to someone refused for lack of access.
 		oauth2.SetAuthURLParam("prompt", "login")), nil
 }
 
-// A session is a logged-in Client of one Site, which its cookie holds.
+// The sessions this server writes, and the only ones it reads. Any other
+// format, older or newer, is no session. So is one for another purpose, which
+// a later kind of visitor would have.
+const (
+	sessionFormat  = 2
+	purposeEditing = "editing"
+)
+
+// A session is a Person signed in on one Site, which its cookie holds. It says
+// nothing about what they may do.
 type session struct {
-	Site string `json:"site"`
-	// Subject is the person's user ID in Zitadel.
-	Subject string    `json:"subject"`
-	Name    string    `json:"name"`
+	Format  int    `json:"format"`
+	Purpose string `json:"purpose"`
+	// ID tells this session from the Person's others.
+	ID uuid.UUID `json:"id"`
+	// Site is the Site's, which outlives its address name.
+	Site    uuid.UUID `json:"site"`
+	Person  uuid.UUID `json:"person"`
+	Account uuid.UUID `json:"account"`
+	Epoch   int64     `json:"epoch"`
 	Locale  string    `json:"locale"`
-	Expires time.Time `json:"expires"`
+	// SignedIn is when they authenticated.
+	SignedIn time.Time `json:"signedIn"`
+	Expires  time.Time `json:"expires"`
 }
 
 // Finish ends a login on s: it sets the session's cookies, and returns the
-// path to send the browser back to. Its errors are ErrNotALogin,
-// ErrOtherOrganization, ErrNoRole, ErrNoName, or any other when Zitadel could
+// path to send the browser back to. Its errors are ErrNotALogin, a
+// *RefusedError, ErrUnfitName, or any other when Zitadel or the database could
 // not be reached.
 func (z *Zitadel) Finish(w http.ResponseWriter, r *http.Request, s site.Site) (string, error) {
 	a, ok := z.readAttempt(r, s)
@@ -308,38 +325,71 @@ func (z *Zitadel) Finish(w http.ResponseWriter, r *http.Request, s site.Site) (s
 	if q.Get("code") == "" {
 		return "", fmt.Errorf("%w: no code", ErrNotALogin)
 	}
-	who, err := z.identify(r, s, a, q.Get("code"))
+	who, err := z.identify(r, a, q.Get("code"))
 	if err != nil {
 		return "", err
 	}
-	if who.OrganizationID != s.ZitadelOrganizationID {
-		// The browser carried the scope that asks Zitadel for the Site's
-		// organization, and could have changed it. When no scope asks for
-		// the person's organization, Zitadel names none, which is refused too.
+	sess, err := z.admit(r.Context(), s, who)
+	var refused *RefusedError
+	if errors.As(err, &refused) || errors.Is(err, ErrUnfitName) {
+		// Whoever logged in here before them, or they themselves before their
+		// access was taken away, is no longer the one at this browser.
 		clearSession(w, r)
-		return "", ErrOtherOrganization
 	}
-	if len(who.Roles[s.ZitadelRole]) == 0 {
-		// Whoever logged in here before them, or they themselves before the
-		// role was taken away, is no longer the one at this browser.
-		clearSession(w, r)
-		return "", ErrNoRole
+	if err != nil {
+		return "", err
 	}
-	if !(publish.Client{Name: who.Name}).Named() {
-		clearSession(w, r)
-		return "", ErrNoName
-	}
-
-	sealed, err := z.sealer.seal(sessionCookie.name, session{
-		// A Client with no preferred language in Zitadel has no locale.
-		Site: s.ID, Subject: who.Subject, Name: who.Name, Locale: cmp.Or(who.Locale, s.Locale), Expires: z.now().Add(sessionLifetime),
-	})
+	sealed, err := z.sealer.seal(sessionCookie.name, sess)
 	if err != nil {
 		return "", err
 	}
 	sessionCookie.set(w, r, sealed)
 	markerCookie.set(w, r, "1")
 	return string(a.Return), nil
+}
+
+// admit returns the session of who on s, once Edity knows them and lets them
+// view it.
+func (z *Zitadel) admit(ctx context.Context, s site.Site, who person) (session, error) {
+	// The browser carried the scope that asks Zitadel for this organization,
+	// and could have changed it. When no scope asks for the person's
+	// organization, Zitadel names none, which is refused too.
+	if who.OrganizationID != z.organizationID {
+		return session{}, &RefusedError{Reason: WrongAccount}
+	}
+	if !who.emailVerified {
+		return session{}, &RefusedError{Reason: EmailUnverified}
+	}
+	in, err := z.access.SignIn(ctx, access.Account{Issuer: z.issuer, Subject: who.Subject, Name: who.Name})
+	if err != nil {
+		return session{}, err
+	}
+	actor := access.Actor{ID: in.PersonID}
+	id, err := z.access.FindSite(ctx, s.ID)
+	if err != nil && !errors.Is(err, access.ErrNoSite) {
+		return session{}, err
+	}
+	// Nobody has access to a Site that the database doesn't know.
+	decision := access.Decision{Reason: access.NoAccess}
+	if err == nil {
+		if decision, err = z.access.Check(ctx, actor, access.View, access.Site{ID: id}); err != nil {
+			return session{}, err
+		}
+	}
+	if !decision.Allowed {
+		others, err := z.access.Sites(ctx, actor, access.View)
+		if err != nil {
+			return session{}, err
+		}
+		return session{}, &RefusedError{Reason: decision.Reason, NoSites: decision.Reason == access.NoAccess && len(others) == 0}
+	}
+	now := z.now()
+	return session{
+		Format: sessionFormat, Purpose: purposeEditing, ID: uuid.New(), Site: id,
+		Person: in.PersonID, Account: in.AccountID, Epoch: in.Epoch,
+		// A Client with no preferred language in Zitadel has no locale.
+		Locale: cmp.Or(who.Locale, s.Locale), SignedIn: now, Expires: now.Add(sessionLifetime),
+	}, nil
 }
 
 // readAttempt reads the login r's browser started on s, while it lasts.
@@ -360,21 +410,21 @@ type person struct {
 	// OrganizationID is the organization the person belongs to. It is not
 	// urn:zitadel:iam:org:id, which repeats the one the login asked for.
 	OrganizationID string `json:"urn:zitadel:iam:user:resourceowner:id"`
-	// Roles holds, under each role's key, the organizations that gave it,
-	// which need not be the person's.
-	Roles map[string]map[string]string `json:"urn:zitadel:iam:org:project:roles"`
+	// emailVerified tells whether Zitadel has the person's email address, and
+	// they confirmed it.
+	emailVerified bool
 }
 
 // identify exchanges the callback's code and returns who logged in. It reads
 // them from userinfo, which asserts what the scopes asked for whatever the
 // application's settings, unlike the ID token, which needs them turned on.
-func (z *Zitadel) identify(r *http.Request, s site.Site, a attempt, code string) (person, error) {
+func (z *Zitadel) identify(r *http.Request, a attempt, code string) (person, error) {
 	provider, err := z.discover(r.Context())
 	if err != nil {
 		return person{}, err
 	}
 	ctx := oidc.ClientContext(r.Context(), z.client)
-	token, err := z.config(provider, r, s).Exchange(ctx, code, oauth2.VerifierOption(a.Verifier))
+	token, err := z.config(provider, r).Exchange(ctx, code, oauth2.VerifierOption(a.Verifier))
 	var refused *oauth2.RetrieveError
 	if errors.As(err, &refused) && refused.Response.StatusCode < 500 {
 		return person{}, fmt.Errorf("%w: Zitadel refused the code: %w", ErrNotALogin, err)
@@ -404,6 +454,7 @@ func (z *Zitadel) identify(r *http.Request, s site.Site, a attempt, code string)
 	if err := info.Claims(&who); err != nil {
 		return person{}, fmt.Errorf("%w: its userinfo: %w", ErrNotALogin, err)
 	}
+	who.emailVerified = info.Email != "" && info.EmailVerified
 	return who, nil
 }
 
@@ -420,18 +471,46 @@ func clearSession(w http.ResponseWriter, r *http.Request) {
 	markerCookie.clear(w, r)
 }
 
-// Client returns the Client of the session r carries for s, and false when
-// r carries none, or an expired one.
-func (z *Zitadel) Client(r *http.Request, s site.Site) (publish.Client, bool) {
+// A Session is who a request comes from: a Person signed in on one Site.
+type Session struct {
+	// Actor is the Person, and Site the Site, as access knows them.
+	Actor access.Actor
+	Site  uuid.UUID
+	// Client is the Person as the Site shows them. One who was erased has no
+	// name.
+	Client publish.Client
+}
+
+// Session returns the session r carries for s. Its error is ErrNoSession when r
+// carries none, or one that no longer counts, and any other when the database
+// gave no answer. A session is no permission: access has that answer.
+func (z *Zitadel) Session(r *http.Request, s site.Site) (Session, error) {
 	c, err := r.Cookie(sessionCookie.name)
 	if err != nil {
-		return publish.Client{}, false
+		return Session{}, ErrNoSession
 	}
 	var sess session
-	if !z.sealer.open(sessionCookie.name, c.Value, &sess) || sess.Site != s.ID || !z.now().Before(sess.Expires) {
-		return publish.Client{}, false
+	if !z.sealer.open(sessionCookie.name, c.Value, &sess) || sess.Format != sessionFormat || sess.Purpose != purposeEditing ||
+		!z.now().Before(sess.Expires) {
+		return Session{}, ErrNoSession
 	}
-	return publish.Client{ID: sess.Subject, Name: sess.Name, Locale: sess.Locale}, true
+	id, err := z.access.FindSite(r.Context(), s.ID)
+	if errors.Is(err, access.ErrNoSite) || err == nil && id != sess.Site {
+		return Session{}, ErrNoSession
+	}
+	if err != nil {
+		return Session{}, err
+	}
+	name, err := z.access.SignedIn(r.Context(), access.Login{PersonID: sess.Person, AccountID: sess.Account, Epoch: sess.Epoch})
+	if errors.Is(err, access.ErrSignedOut) {
+		return Session{}, ErrNoSession
+	}
+	if err != nil {
+		return Session{}, err
+	}
+	return Session{
+		Actor: access.Actor{ID: sess.Person}, Site: sess.Site, Client: publish.Client{Name: name, Locale: sess.Locale},
+	}, nil
 }
 
 // returnPath is the path on the Site that value names, or the Site's home

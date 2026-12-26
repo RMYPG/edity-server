@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/RMYPG/edity-server/internal/access"
 	"github.com/RMYPG/edity-server/internal/config"
 	"github.com/RMYPG/edity-server/internal/github"
 	"github.com/RMYPG/edity-server/internal/issues"
@@ -22,6 +23,7 @@ import (
 	"github.com/RMYPG/edity-server/internal/rollout"
 	"github.com/RMYPG/edity-server/internal/server"
 	"github.com/RMYPG/edity-server/internal/site"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func main() {
@@ -52,16 +54,24 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	// The service runs in the cluster and answers from memory.
 	rollouts := rollout.New(cfg.SiteStatus, &http.Client{Timeout: 10 * time.Second})
 	tracker := progress.New(repository, publisher.BotLogin, rollouts, reporter)
+	// It connects when a request first needs it, so the server starts, and
+	// answers that it is healthy, without its database.
+	database, err := pgxpool.NewWithConfig(ctx, cfg.Database)
+	if err != nil {
+		return err
+	}
+	defer database.Close()
+	people := access.New(database)
 	zitadel, err := login.New(login.Options{
-		Issuer: cfg.Zitadel.Issuer, ClientID: cfg.Zitadel.ClientID, Key: cfg.SessionKey, ProjectID: cfg.Zitadel.ProjectID,
-		ServiceUser: cfg.Zitadel.ServiceUser,
+		Issuer: cfg.Zitadel.Issuer, ClientID: cfg.Zitadel.ClientID, Key: cfg.SessionKey,
+		OrganizationID: cfg.Zitadel.OrganizationID, Access: people,
 	})
 	if err != nil {
 		return err
 	}
-	warnWithoutServiceKey(logger, cfg.Zitadel.ServiceUser)
 	services := server.Services{
 		Sessions:  zitadel,
+		Access:    people,
 		Login:     zitadel,
 		Publisher: publish.New(repository, publisher.BotLogin),
 		Reporter:  reporter,
@@ -98,15 +108,6 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		return err
 	}
 	return nil
-}
-
-// warnWithoutServiceKey says at once that no Publish can go through yet,
-// which each Publish would otherwise be the first to tell. It stops nothing:
-// the key's file can come after the server, and logins don't need it.
-func warnWithoutServiceKey(logger *slog.Logger, serviceUser func() (login.ServiceUser, error)) {
-	if _, err := serviceUser(); err != nil {
-		logger.Warn("no usable key of Zitadel's service user yet: every Publish answers 503 until there is one", "error", err.Error())
-	}
 }
 
 // httpServer bounds how long a client may take to send a request, and how
