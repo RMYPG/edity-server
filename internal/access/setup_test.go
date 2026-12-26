@@ -1,15 +1,20 @@
 package access_test
 
 import (
+	"bytes"
+	"context"
 	"errors"
+	"net"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/RMYPG/edity-server/internal/access"
 	"github.com/RMYPG/edity-server/internal/database"
 	"github.com/RMYPG/edity-server/internal/postgrestest"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const issuer = "https://issuer.example"
@@ -187,6 +192,7 @@ func TestSetUpCreatesNothingWhenItIsRefused(t *testing.T) {
 		"no reason":               {func(s *access.Setup) { s.Reason = " " }, "a reason is required"},
 		"an address as a reason":  {func(s *access.Setup) { s.Reason = "asked by ana@example.com" }, "the reason holds an @"},
 		"no Developer":            {func(s *access.Setup) { s.Developer.Subject = "" }, "the Developer's account needs"},
+		"an address as a subject": {func(s *access.Setup) { s.Administrator.Subject = "ana@example.com" }, "the Administrator's subject is an address"},
 		"no Organization":         {func(s *access.Setup) { s.Organization = " " }, "the Organization needs a name"},
 		"a Site name with spaces": {func(s *access.Setup) { s.Site = "New shop" }, `"New shop" is not lowercase`},
 		"an unknown Permission":   {func(s *access.Setup) { s.Permissions = []access.Action{view, "merge"} }, `"merge" is not a Permission`},
@@ -211,6 +217,53 @@ func TestSetUpCreatesNothingWhenItIsRefused(t *testing.T) {
 		if after := contents(t, conn); !slices.Equal(after, before) {
 			t.Fatalf("%s: it left\n%s", name, strings.Join(after, "\n"))
 		}
+	}
+}
+
+// lossy is a connection that breaks when the answer to COMMIT arrives.
+type lossy struct {
+	net.Conn
+	committing atomic.Bool
+}
+
+func (c *lossy) Write(b []byte) (int, error) {
+	if bytes.Contains(b, []byte("commit")) {
+		c.committing.Store(true)
+	}
+	return c.Conn.Write(b)
+}
+
+func (c *lossy) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if err == nil && c.committing.Load() {
+		return 0, net.ErrClosed
+	}
+	return n, err
+}
+
+func TestSetUpNeverSaysNothingHappenedWhenItCanNotKnow(t *testing.T) {
+	db := postgrestest.Migrated(t)
+	cfg, err := pgxpool.ParseConfig(db.URL(database.Command))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
+		conn, err := new(net.Dialer).DialContext(ctx, network, address)
+		return &lossy{Conn: conn}, err
+	}
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+
+	_, err = access.New(pool).SetUp(t.Context(), shop())
+
+	if !errors.Is(err, access.ErrUnknownOutcome) || strings.Contains(err.Error(), "nothing was set up") {
+		t.Errorf("got %v, want ErrUnknownOutcome alone", err)
+	}
+	if _, err := open(t, db.URL(database.Command)).FindSite(t.Context(), "shop"); err != nil {
+		t.Errorf("the Site was set up all the same, and looking for it gives %v", err)
 	}
 }
 

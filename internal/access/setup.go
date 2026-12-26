@@ -64,6 +64,11 @@ func (s Setup) check() error {
 		if person.account.Issuer == "" || person.account.Subject == "" {
 			errs = append(errs, fmt.Errorf("the %s's account needs an issuer and a subject", person.who))
 		}
+		// Nobody could sign in as this Person, and the Site's name would be
+		// used up.
+		if strings.Contains(person.account.Subject, "@") {
+			errs = append(errs, fmt.Errorf("the %s's subject is an address, not the account's ID", person.who))
+		}
 	}
 	if strings.TrimSpace(s.Organization) == "" {
 		errs = append(errs, errors.New("the Organization needs a name"))
@@ -94,6 +99,9 @@ func (a *Access) SetUp(ctx context.Context, s Setup) (SetupResult, error) {
 	var refused *pgconn.PgError
 	if errors.As(err, &refused) && (refused.ConstraintName == "site_slug_key" || refused.ConstraintName == "site_slug_pkey") {
 		err = ErrNameTaken
+	}
+	if errors.Is(err, ErrUnknownOutcome) {
+		return SetupResult{}, err
 	}
 	if err != nil {
 		return SetupResult{}, fmt.Errorf("nothing was set up: %w", err)

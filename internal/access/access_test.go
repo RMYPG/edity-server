@@ -103,6 +103,19 @@ func TestACapIsTheMostACollaboratorsPeopleMayDo(t *testing.T) {
 	}
 }
 
+func TestACapIsForOneCollaboratorOnOneSite(t *testing.T) {
+	w := newWorld(t)
+	agency, other, luis := w.organization(), w.organization(), w.person()
+	capped, free := w.site(w.organization()), w.site(w.organization())
+	w.collaborate(agency, capped, view)
+	w.collaborate(agency, free, view, edit, publish)
+	w.collaborate(other, capped, view, edit, publish)
+	w.grantAll(agency, w.member(agency, luis), never, view, edit, publish)
+
+	w.want(luis, capped, yes, denied, denied)
+	w.want(luis, free, yes, yes, yes)
+}
+
 func TestACapDoesNotGive(t *testing.T) {
 	w := newWorld(t)
 	agency, luis := w.organization(), w.person()
@@ -368,20 +381,25 @@ func TestPublishingAChangeTakesEditingToo(t *testing.T) {
 func TestSitesListsEachSiteByName(t *testing.T) {
 	w := newWorld(t)
 	shop, agency, ana := w.organization(), w.organization(), w.person()
-	sites := []uuid.UUID{w.site(shop), w.site(shop), w.site(agency)}
-	w.site(w.organization())
 	w.grantAll(shop, w.member(shop, ana), never, view)
-	w.grant(agency, w.member(agency, ana), sites[2], never, view)
+	inAgency := w.member(agency, ana)
+	w.site(w.organization())
+	var want []access.SiteRef
+	// Names in the opposite order of identifiers.
+	ids := []uuid.UUID{w.site(shop), w.site(shop), w.site(agency)}
+	owners := map[uuid.UUID]uuid.UUID{ids[0]: shop, ids[1]: shop, ids[2]: agency}
+	w.grant(agency, inAgency, ids[2], never, view)
+	slices.SortFunc(ids, func(a, b uuid.UUID) int { return strings.Compare(b.String(), a.String()) })
+	for i, slug := range []string{"a", "b", "c"} {
+		w.exec("INSERT INTO site_slug(slug, site_id) VALUES ($1, $2)", slug, ids[i])
+		w.exec("UPDATE site SET slug = $1 WHERE id = $2", slug, ids[i])
+		want = append(want, access.SiteRef{ID: ids[i], Slug: slug, OrganizationID: owners[ids[i]]})
+	}
 
 	got, err := w.Sites(t.Context(), access.Actor{ID: ana}, view)
 
-	if err != nil || len(got) != 3 || !slices.IsSortedFunc(got, func(a, b access.SiteRef) int { return strings.Compare(a.Slug, b.Slug) }) {
-		t.Fatalf("got %+v, %v, want three Sites by name", got, err)
-	}
-	for _, s := range got {
-		if !slices.Contains(sites, s.ID) || s.Slug != s.ID.String() {
-			t.Errorf("got %+v, want one of %v with its name", s, sites)
-		}
+	if err != nil || !slices.Equal(got, want) {
+		t.Errorf("got %+v, %v, want %+v", got, err, want)
 	}
 }
 
