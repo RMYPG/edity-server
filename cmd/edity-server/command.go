@@ -55,6 +55,7 @@ func runCommand(args []string, getenv func(string) string, stdout, stderr io.Wri
 	flags := flag.NewFlagSet("edity-server "+name, flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	run := c.prepare(flags)
+	refuseRepeats(flags)
 	// Parse prints what is wrong itself.
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		return 0
@@ -73,6 +74,43 @@ func runCommand(args []string, getenv func(string) string, stdout, stderr io.Wri
 		return 1
 	}
 	return 0
+}
+
+// refuseRepeats makes each flag work once. The flag package keeps the last of
+// several without a word, so that -permissions edit -permissions publish would
+// leave out edit.
+func refuseRepeats(flags *flag.FlagSet) {
+	declared := map[string]flag.Value{}
+	flags.VisitAll(func(f *flag.Flag) {
+		declared[f.Name] = f.Value
+		f.Value = &once{Value: f.Value}
+	})
+	flags.Usage = func() {
+		// What the help says of a flag depends on the type of its value.
+		flags.VisitAll(func(f *flag.Flag) { f.Value = declared[f.Name] })
+		_, _ = fmt.Fprintf(flags.Output(), "Usage of %s:\n", flags.Name())
+		flags.PrintDefaults()
+	}
+}
+
+// once is the value of a flag that can be given once.
+type once struct {
+	flag.Value
+	given bool
+}
+
+func (o *once) Set(text string) error {
+	if o.given {
+		return errors.New("it was given twice")
+	}
+	o.given = true
+	return o.Value.Set(text)
+}
+
+// IsBoolFlag lets a flag that needs no value go on without one.
+func (o *once) IsBoolFlag() bool {
+	b, ok := o.Value.(interface{ IsBoolFlag() bool })
+	return ok && b.IsBoolFlag()
 }
 
 // openAccess is for the commands that ask about access or change it. The

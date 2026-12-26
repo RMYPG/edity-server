@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"flag"
 	"strings"
 	"testing"
 
@@ -96,5 +97,25 @@ func TestHelpListsTheCommands(t *testing.T) {
 		if status, _, stderr := cli(t, "", name, "-h"); status != 0 || !strings.Contains(stderr, "Usage of edity-server "+name) {
 			t.Errorf("%s -h exits %d with %q", name, status, stderr)
 		}
+	}
+}
+
+func TestNoFlagOfAnyCommandCanBeGivenTwice(t *testing.T) {
+	values := map[string]string{"until": "2999-01-31T18:00:00+01:00", "all-sites": "true", "all-organizations": "true"}
+	for name, c := range commands {
+		flags := flag.NewFlagSet(name, flag.ContinueOnError)
+		c.prepare(flags)
+		flags.VisitAll(func(f *flag.Flag) {
+			value, ok := values[f.Name]
+			if !ok {
+				// Every other flag takes an identifier, or any text.
+				value = "00000000-0000-4000-9000-000000000001"
+			}
+			given := "-" + f.Name + "=" + value
+			status, answer, stderr := cli(t, "", name, given, given)
+			if status != 2 || answer != nil || !strings.Contains(stderr, "-"+f.Name+": it was given twice") {
+				t.Errorf("%s %s twice: exits %d with %v and %q, want 2", name, given, status, answer, stderr)
+			}
+		})
 	}
 }
