@@ -4,9 +4,9 @@
 // only on a Unix socket in a temporary directory. It stops, and its files go,
 // when the test process ends, however it ends.
 //
-// Its roles are those of Edity's database, which are not Edity's to create:
-// the platform does.
-// Only tests import it.
+// Its roles are those of Edity's database, which the platform creates, not a
+// migration. Only tests import it, and only from a package's external tests
+// when that package is internal/database.
 package postgrestest
 
 import (
@@ -18,26 +18,19 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/RMYPG/edity-server/internal/database"
 	"github.com/jackc/pgx/v5"
 )
 
-// The roles of Edity's database. The server and the Developer's commands run
-// as the last two, whose rights the migrations give.
-const (
-	Owner   = "edity_owner"
-	Runtime = "edity_runtime"
-	Command = "edity_command"
-)
-
-// superuser is the role initdb makes. No role of Edity's is one.
-const superuser = "postgres"
+// Superuser is the role initdb makes. No role of Edity's is one, so a test
+// uses it only for what the platform does.
+const Superuser = "postgres"
 
 // startTimeout is how long PostgreSQL may take to answer, on a machine that
 // runs every package's tests at once.
@@ -49,16 +42,37 @@ type Database struct {
 	name   string
 }
 
-// New returns an empty database that belongs to Owner, and drops it when the
-// test ends.
+// New returns an empty database that belongs to database.Owner, and drops it
+// when the test ends. A test that needs the tables asks for Migrated.
 func New(t testing.TB) *Database {
+	t.Helper()
+	return running(t).create(t, "template0")
+}
+
+// Migrated is New with every migration applied.
+func Migrated(t testing.TB) *Database {
+	t.Helper()
+	s := running(t)
+	// Migrated once and copied, which is quicker than migrating each.
+	if err := s.template(); err != nil {
+		t.Fatalf("migrating the tests' database: %v", err)
+	}
+	return s.create(t, migrated)
+}
+
+func running(t testing.TB) *server {
 	t.Helper()
 	s, err := started()
 	if err != nil {
 		t.Fatalf("starting PostgreSQL: %v", err)
 	}
+	return s
+}
+
+func (s *server) create(t testing.TB, template string) *Database {
+	t.Helper()
 	db := &Database{server: s, name: fmt.Sprintf("test_%d", s.databases.Add(1))}
-	if err := s.exec(fmt.Sprintf("CREATE DATABASE %s OWNER %s TEMPLATE template0", db.name, Owner)); err != nil {
+	if err := s.exec(fmt.Sprintf("CREATE DATABASE %s OWNER %s TEMPLATE %s", db.name, database.Owner, template)); err != nil {
 		t.Fatalf("creating the test's database: %v", err)
 	}
 	t.Cleanup(func() {
@@ -92,6 +106,26 @@ type server struct {
 	// alive is the end of a pipe that only this process holds. See run.
 	alive     io.Closer
 	databases atomic.Int64
+	// template makes the database Migrated copies, once.
+	template func() error
+}
+
+// migrated is the database Migrated copies. Nothing stays connected to it,
+// which would keep it from being copied.
+const migrated = "migrated"
+
+func (s *server) migrate() error {
+	if err := s.exec(fmt.Sprintf("CREATE DATABASE %s OWNER %s TEMPLATE template0", migrated, database.Owner)); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), startTimeout)
+	defer cancel()
+	conn, err := pgx.Connect(ctx, s.url(database.Owner, migrated))
+	if err != nil {
+		return err
+	}
+	_, err = database.Migrate(ctx, conn)
+	return errors.Join(err, conn.Close(ctx))
 }
 
 // started starts PostgreSQL once in the life of the test process.
@@ -103,6 +137,7 @@ func start() (*server, error) {
 		return nil, err
 	}
 	s := &server{dir: dir}
+	s.template = sync.OnceValue(s.migrate)
 	if err := s.run(); err != nil {
 		if s.alive != nil {
 			_ = s.alive.Close()
@@ -142,7 +177,7 @@ func (s *server) run() error {
 		return fmt.Errorf("%w: run the tests through mise, which installs PostgreSQL", err)
 	}
 	initdb := exec.CommandContext(ctx, "initdb", "--pgdata", filepath.Join(s.dir, "data"), //nolint:gosec // The directory is ours.
-		"--username", superuser, "--auth", "trust", "--encoding", "UTF8", "--no-locale", "--no-sync")
+		"--username", Superuser, "--auth", "trust", "--encoding", "UTF8", "--no-locale", "--no-sync")
 	if out, err := initdb.CombinedOutput(); err != nil {
 		return fmt.Errorf("initdb: %w\n%s", err, out)
 	}
@@ -172,29 +207,26 @@ func (s *server) run() error {
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
-	return s.exec(fmt.Sprintf("CREATE ROLE %s LOGIN; CREATE ROLE %s LOGIN; CREATE ROLE %s LOGIN", Owner, Runtime, Command))
+	return s.exec(fmt.Sprintf("CREATE ROLE %s LOGIN; CREATE ROLE %s LOGIN; CREATE ROLE %s LOGIN",
+		database.Owner, database.Runtime, database.Command))
 }
 
-func (s *server) url(role, database string) string {
+func (s *server) url(role, name string) string {
 	return (&url.URL{
-		Scheme: "postgres", User: url.User(role), Path: "/" + database,
+		Scheme: "postgres", User: url.User(role), Path: "/" + name,
 		RawQuery: url.Values{"host": {s.dir}}.Encode(),
 	}).String()
 }
 
-// exec runs statements as the superuser, each in a transaction of its own.
+// exec runs statements as the superuser.
 func (s *server) exec(statements string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), startTimeout)
 	defer cancel()
-	conn, err := pgx.Connect(ctx, s.url(superuser, "postgres"))
+	conn, err := pgx.Connect(ctx, s.url(Superuser, "postgres"))
 	if err != nil {
 		return err
 	}
 	defer func() { _ = conn.Close(ctx) }()
-	for statement := range strings.SplitSeq(statements, ";") {
-		if _, err := conn.Exec(ctx, statement); err != nil {
-			return err
-		}
-	}
-	return nil
+	_, err = conn.Exec(ctx, statements)
+	return err
 }
