@@ -283,7 +283,24 @@ paths:
         '401':
           $ref: '#/components/responses/NoSession'
         '403':
-          $ref: '#/components/responses/Refused'
+          description: |
+            The Client may not edit the Site, whatever else they may do there.
+            The session stays, since access can come back. The answer has the
+            Client's language besides the reason, since the Editor has no
+            session to take it from.
+
+            A request from another origin, as in `ForeignOrigin`, is answered
+            in text.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionRefusal'
+              example:
+                reason: paused
+                locale: es
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/Message'
         '404':
           $ref: '#/components/responses/UnknownSite'
         '503':
@@ -595,9 +612,9 @@ components:
       description: |
         The request comes from another origin, as in `ForeignOrigin`, or the
         Client may not do what it asks for. Viewing the Site covers a Publish's
-        progress, editing it the Editor's start, and publishing takes a
-        Permission of its own besides the one to edit. The session stays, since
-        access can come back. Nothing was committed.
+        progress, and publishing takes a Permission of its own besides the one
+        to edit. The session stays, since access can come back. Nothing was
+        committed.
 
         What the Client may not do is answered as JSON, with the reason. A
         request from another origin, which the Editor never makes, is answered
@@ -681,6 +698,18 @@ components:
       properties:
         reason:
           $ref: '#/components/schemas/Reason'
+
+    SessionRefusal:
+      description: Why the Client may not edit the Site, and the language to say it in.
+      type: object
+      required: [reason, locale]
+      additionalProperties: false
+      properties:
+        reason:
+          $ref: '#/components/schemas/Reason'
+        locale:
+          description: The Client's locale, as in `Session`.
+          type: string
 
     Reason:
       description: |

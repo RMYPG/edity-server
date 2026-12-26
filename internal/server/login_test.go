@@ -9,6 +9,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -728,8 +729,8 @@ func TestALoginWithoutAFitNameGetsNoSession(t *testing.T) {
 
 			rec := b.logIn(ana, "/_edity/login")
 
-			if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "name") {
-				t.Errorf("status = %d, want %d and a word about the name: %s", rec.Code, http.StatusForbidden, rec.Body)
+			if rec.Code != http.StatusForbidden || !regexp.MustCompile("name .* Developer").MatchString(rec.Body.String()) {
+				t.Errorf("status = %d, want %d, and that the Developer has to fix the name: %s", rec.Code, http.StatusForbidden, rec.Body)
 			}
 			noSession(t, rec)
 			sessionEnded(t, b, rec)

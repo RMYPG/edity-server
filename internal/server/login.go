@@ -105,12 +105,17 @@ func (h *loginHandler) session(w http.ResponseWriter, r *http.Request) {
 		h.gate.refuse(w, r, s, &deniedError{err: err})
 		return
 	}
-	if !may.Edit.Allowed {
-		h.gate.refuse(w, r, s, &deniedError{reason: may.Edit.Reason})
-		return
-	}
 	// It tells who this browser is logged in as, so no cache may keep it.
 	w.Header().Set("Cache-Control", "no-store")
+	if !may.Edit.Allowed {
+		h.gate.logRefused(r, s, may.Edit.Reason)
+		// The Editor has no session to take the language from.
+		writeJSON(w, http.StatusForbidden, struct {
+			Reason access.Reason `json:"reason"`
+			Locale string        `json:"locale"`
+		}{may.Edit.Reason, who.Client.Locale})
+		return
+	}
 	writeJSON(w, http.StatusOK, struct {
 		Name        string          `json:"name"`
 		Locale      string          `json:"locale"`
