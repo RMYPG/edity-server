@@ -213,6 +213,10 @@ func TestShowListsOrganizationsAndPeopleWithoutTheirNames(t *testing.T) {
 	if err != nil || len(one) != 1 || one[0].Name != "bakery" || len(one[0].Members) != 2 {
 		t.Errorf("got %+v, %v, want the bakery with two Members", one, err)
 	}
+	held, err := o.dev.PersonAccess(t.Context(), issuer, "carmen")
+	if err != nil || len(held.Memberships) != 2 || held.Memberships[0].Subjects != nil || held.Memberships[1].Subjects != nil {
+		t.Errorf("got %+v, %v, want two memberships without her account", held.Memberships, err)
+	}
 	if _, err := o.dev.Organizations(t.Context(), new(uuid.New())); !errors.Is(err, access.ErrNoOrganization) {
 		t.Errorf("got %v, want ErrNoOrganization", err)
 	}

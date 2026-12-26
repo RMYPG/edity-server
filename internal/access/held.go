@@ -47,8 +47,9 @@ type Membership struct {
 	Organization uuid.UUID `json:"organization"`
 	Member       uuid.UUID `json:"member"`
 	Person       uuid.UUID `json:"person"`
-	// Subjects are the IDs of their accounts, which the commands take.
-	Subjects []string `json:"subjects"`
+	// Subjects are the IDs of their accounts, which the commands take. Only
+	// Organizations gives them.
+	Subjects []string `json:"subjects,omitempty"`
 	// Active is false once they are disabled.
 	Active bool        `json:"active"`
 	Role   string      `json:"role"`
@@ -175,6 +176,11 @@ func readAccess(ctx context.Context, tx pgx.Tx, person uuid.UUID) (PersonAccess,
 		return held, fmt.Errorf("reading what the Owners limit: %w", err)
 	}
 	held.Memberships, err = readMemberships(ctx, tx, &person, nil)
+	// A log that kept one next to the Person's identifier would still tell who
+	// an erased Person was.
+	for i := range held.Memberships {
+		held.Memberships[i].Subjects = nil
+	}
 	return held, err
 }
 

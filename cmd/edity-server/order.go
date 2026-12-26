@@ -76,7 +76,7 @@ func declareOrganization(flags *flag.FlagSet) *uuid.UUID {
 // declareScope reads the Sites a command gives or takes Permissions on.
 func declareScope(flags *flag.FlagSet, scope *access.Scope, allSites string) {
 	flags.Func("sites", `the Sites' address names, such as "shop,bakery"`, func(text string) error {
-		scope.Sites = splitList(text)
+		scope.Sites = append(scope.Sites, splitList(text)...)
 		return nil
 	})
 	flags.BoolVar(&scope.AllSites, "all-sites", false, allSites)
