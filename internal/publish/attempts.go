@@ -157,8 +157,9 @@ func (p *Publisher) find(ctx context.Context, repo Repository, head string, id u
 func (p *Publisher) Settles(ctx context.Context, sites []site.Site, period time.Duration) {
 	tick := time.NewTicker(period)
 	defer tick.Stop()
-	for round := 0; ; round++ {
-		p.settle(ctx, sites, round)
+	s := settler{Publisher: p, absent: map[uuid.UUID]bool{}}
+	for {
+		s.settle(ctx, sites)
 		select {
 		case <-ctx.Done():
 			return
@@ -167,9 +168,19 @@ func (p *Publisher) Settles(ctx context.Context, sites []site.Site, period time.
 	}
 }
 
-// settle is one round of Settles, whose number tells which attempt of a Site
-// goes first: each has its turn, so that none can hold up the others for good.
-func (p *Publisher) settle(ctx context.Context, sites []site.Site, round int) {
+// settler is what Settles remembers between its rounds.
+type settler struct {
+	*Publisher
+	round int
+	// absent are the open attempts whose commit was not on main in an earlier
+	// round.
+	absent map[uuid.UUID]bool
+}
+
+// settle is one round. Its number tells which attempt of a Site goes first: each
+// has its turn, so that none can hold up the others for good.
+func (p *settler) settle(ctx context.Context, sites []site.Site) {
+	defer func() { p.round++ }()
 	open, err := p.attempts.OpenAttempts(ctx, underWay)
 	if ctx.Err() != nil {
 		return
@@ -187,7 +198,7 @@ func (p *Publisher) settle(ctx context.Context, sites []site.Site, round int) {
 		// A Site whose GitHub is slow holds up the others for this long at most.
 		looking, cancel := context.WithTimeout(ctx, lookTimeout)
 		attempts := bySite[slug]
-		first := round % len(attempts)
+		first := p.round % len(attempts)
 		for _, o := range slices.Concat(attempts[first:], attempts[:first]) {
 			err := p.settleOne(looking, sites, o)
 			if ctx.Err() != nil {
@@ -205,7 +216,7 @@ func (p *Publisher) settle(ctx context.Context, sites []site.Site, round int) {
 }
 
 // settleOne returns nil once the end of o is told and recorded.
-func (p *Publisher) settleOne(ctx context.Context, sites []site.Site, o access.OpenAttempt) error {
+func (p *settler) settleOne(ctx context.Context, sites []site.Site, o access.OpenAttempt) error {
 	i := slices.IndexFunc(sites, func(s site.Site) bool { return slices.Contains(o.Slugs, s.ID) })
 	if i < 0 {
 		return errors.New("this server does not serve its Site")
@@ -236,7 +247,7 @@ func (p *Publisher) settleOne(ctx context.Context, sites []site.Site, o access.O
 // neverLanded ends o, whose commit is not on main although main has moved on
 // from its parent. GitHub can't make it any more, and if nobody rewrote main it
 // never did. How long ago o started plays no part.
-func (p *Publisher) neverLanded(ctx context.Context, repo Repository, o access.OpenAttempt) error {
+func (p *settler) neverLanded(ctx context.Context, repo Repository, o access.OpenAttempt) error {
 	rewritten, err := repo.LastRewrite(ctx, branch)
 	if err != nil {
 		return err
@@ -245,5 +256,15 @@ func (p *Publisher) neverLanded(ctx context.Context, repo Repository, o access.O
 	if rewritten.After(o.Started.Add(-clockSlack)) {
 		return errRewritten
 	}
-	return p.attempts.AttemptFailed(ctx, o.ID)
+	if !p.absent[o.ID] {
+		// GitHub may list a rewrite a little after it shows the new main, so
+		// the next round has to find the same.
+		p.absent[o.ID] = true
+		return errAbsent
+	}
+	if err := p.attempts.AttemptFailed(ctx, o.ID); err != nil {
+		return err
+	}
+	delete(p.absent, o.ID)
+	return nil
 }

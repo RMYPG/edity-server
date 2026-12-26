@@ -54,7 +54,8 @@ type Repository interface {
 	// Since returns every commit head has and base has not, and
 	// github.ErrNotAfter when head does not come after base.
 	Since(ctx context.Context, base, head string) ([]github.GitCommit, error)
-	// LastRewrite returns when branch was last force pushed, or the zero time.
+	// LastRewrite returns when branch was last force pushed, deleted or created,
+	// or the zero time.
 	LastRewrite(ctx context.Context, branch string) (time.Time, error)
 	// Commits returns the newest commits from ref back that change the
 	// file at path, newest first.
@@ -212,8 +213,8 @@ func (e *BrokenError) Unwrap() error { return e.Reason }
 // ErrBusy is a Publish that main kept moving under.
 var ErrBusy = errors.New("main moved each time the Publish went to commit")
 
-// errUntold is an ErrBusy that may have made its commit all the same.
-var errUntold = fmt.Errorf("%w: GitHub did not tell whether it made a commit", ErrBusy)
+// ErrUntold is an ErrBusy that may have made its commit all the same.
+var ErrUntold = fmt.Errorf("%w: GitHub did not tell whether it made a commit", ErrBusy)
 
 // ErrNotRecorded is a Publish that committed nothing because the database
 // didn't take the record of it.
@@ -249,13 +250,25 @@ func (p *Publisher) Publish(ctx context.Context, s site.Site, d Draft, authorize
 	var open []attempt
 	var author Author
 	var authorized []fields.Kind
+	// giveUp ends a Publish that err stopped, without saying that it committed
+	// nothing when an answer was lost.
+	giveUp := func(err error) error {
+		if len(open) == 0 {
+			return err
+		}
+		return fmt.Errorf("%w, and then: %s", ErrUntold, err.Error())
+	}
 	for try := range tries {
 		if try > 0 {
 			if err := p.wait(ctx, try); err != nil {
-				return Published{}, err
+				return Published{}, giveUp(err)
 			}
 		}
 		head, err := repo.Head(ctx, branch)
+		if err != nil && len(open) > 0 {
+			// The search for its commit starts with this.
+			continue
+		}
 		if err != nil {
 			return Published{}, err
 		}
@@ -269,8 +282,11 @@ func (p *Publisher) Publish(ctx context.Context, s site.Site, d Draft, authorize
 			continue
 		}
 		pl, err := p.prepare(ctx, repo, head, d)
-		if err != nil {
+		if answersDraft(err) {
 			return Published{}, err
+		}
+		if err != nil {
+			return Published{}, giveUp(err)
 		}
 		if slices.ContainsFunc(pl.kinds, func(k fields.Kind) bool { return !slices.Contains(authorized, k) }) {
 			if author, err = authorize(ctx, pl.kinds); err != nil {
@@ -282,11 +298,8 @@ func (p *Publisher) Publish(ctx context.Context, s site.Site, d Draft, authorize
 			return *pl.done, nil
 		}
 		a, err := p.start(ctx, pl, author)
-		if err != nil && len(open) > 0 {
-			return Published{}, fmt.Errorf("%w, and then: %s", errUntold, err.Error())
-		}
 		if err != nil {
-			return Published{}, err
+			return Published{}, giveUp(err)
 		}
 		sha, err := repo.CreateCommit(ctx, pl.commit)
 		switch {
@@ -300,7 +313,7 @@ func (p *Publisher) Publish(ctx context.Context, s site.Site, d Draft, authorize
 			p.failed(ctx, a.id)
 		default:
 			p.failed(ctx, a.id)
-			return Published{}, err
+			return Published{}, giveUp(err)
 		}
 	}
 	if len(open) == 0 {
@@ -311,7 +324,18 @@ func (p *Publisher) Publish(ctx context.Context, s site.Site, d Draft, authorize
 			return published, nil
 		}
 	}
-	return Published{}, errUntold
+	return Published{}, ErrUntold
+}
+
+// answersDraft tells whether err is what the content on main answers a Draft
+// with, once none of the Publish's own commits is there.
+func answersDraft(err error) bool {
+	var (
+		conflicts  *ConflictsError
+		violations *ViolationsError
+		broken     *BrokenError
+	)
+	return errors.As(err, &conflicts) || errors.As(err, &violations) || errors.As(err, &broken)
 }
 
 // A plan is the commit a Publish makes on one HEAD, or, when it has

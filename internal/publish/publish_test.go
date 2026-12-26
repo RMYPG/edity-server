@@ -38,7 +38,11 @@ type fakeRepo struct {
 	// rewritten is when main was last force pushed.
 	rewritten time.Time
 	// searching runs before Since answers, and its error is the answer.
-	searching func(ctx context.Context) error
+	searching func(ctx context.Context, base string) error
+	// unread is how many times more main can't be read, for failure, and
+	// noFiles is why its files can't.
+	unread           int
+	failure, noFiles error
 }
 
 type answer struct {
@@ -93,12 +97,19 @@ func (r *fakeRepo) Head(_ context.Context, branch string) (string, error) {
 	if branch != "main" {
 		return "", github.ErrNotFound
 	}
+	if r.unread > 0 {
+		r.unread--
+		return "", r.failure
+	}
 	return r.head, nil
 }
 
 func (r *fakeRepo) File(_ context.Context, path, ref string) ([]byte, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.noFiles != nil {
+		return nil, r.noFiles
+	}
 	f, ok := r.commits[ref].files[path]
 	if !ok {
 		return nil, github.ErrNotFound
@@ -142,7 +153,7 @@ func (r *fakeRepo) CreateCommit(_ context.Context, c github.NewCommit) (string, 
 
 func (r *fakeRepo) Since(ctx context.Context, base, head string) ([]github.GitCommit, error) {
 	if r.searching != nil {
-		if err := r.searching(ctx); err != nil {
+		if err := r.searching(ctx, base); err != nil {
 			return nil, err
 		}
 	}
