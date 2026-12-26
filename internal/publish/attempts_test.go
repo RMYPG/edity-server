@@ -73,13 +73,18 @@ func (r *recorded) server(repo Repository) *Publisher {
 	return p
 }
 
-// settle is what a server does soon after it starts, a while after what
+// settle is what a server does in its first two rounds, a while after what
 // happened so far.
 func (r *recorded) settle() {
 	r.t.Helper()
 	r.later("3 minutes")
-	r.server(r.repo).settle(r.t.Context(), []site.Site{sandbox}, 0)
+	s := newSettler(r.server(r.repo))
+	for range 2 {
+		s.settle(r.t.Context(), []site.Site{sandbox})
+	}
 }
+
+func newSettler(p *Publisher) *settler { return &settler{Publisher: p, absent: map[uuid.UUID]bool{}} }
 
 func (r *recorded) later(interval string) {
 	r.t.Helper()
@@ -132,7 +137,8 @@ func (r *recorded) wantPublisher(sha string, want Author) {
 	}
 }
 
-// open are the reasons logged for attempts that stay open.
+// open are the reasons logged for attempts that stay open, each once however
+// many rounds found it.
 func (r *recorded) open() (reasons []string) {
 	r.t.Helper()
 	for line := range strings.Lines(r.logs.String()) {
@@ -152,7 +158,7 @@ func (r *recorded) open() (reasons []string) {
 		reasons = append(reasons, entry.Reason)
 	}
 	r.logs.Reset()
-	return reasons
+	return slices.Compact(reasons)
 }
 
 func price(t *testing.T) Draft {
@@ -303,7 +309,7 @@ func TestNoAttemptFailsBecauseOfItsAge(t *testing.T) {
 	r.repo.answers = []answer{{err: github.ErrUncertain}}
 	_, _ = r.lost(r.repo).Publish(t.Context(), sandbox, price(t), as(r.ana))
 
-	r.server(r.repo).settle(t.Context(), []site.Site{sandbox}, 0)
+	newSettler(r.server(r.repo)).settle(t.Context(), []site.Site{sandbox})
 	if got := r.open(); len(got) != 0 {
 		t.Errorf("one just started is reported open: %q", got)
 	}
@@ -318,7 +324,8 @@ func TestNoAttemptFailsBecauseOfItsAge(t *testing.T) {
 	r.repo.push(map[string]string{"README.md": "later"})
 	r.settle()
 	r.wantStates("once main moved", access.Failed)
-	if got := r.open(); len(got) != 0 {
+	// Not at the first look: the next one had to find the same.
+	if got := r.open(); !slices.Equal(got, []string{string(errAbsent)}) {
 		t.Errorf("reported open: %q", got)
 	}
 }
@@ -328,7 +335,7 @@ func TestAnAttemptOfARewrittenMainStaysOpen(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r := newRecorded(t)
 			if strings.Contains(name, "forgot") {
-				r.repo.searching = func(context.Context) error { return github.ErrNotFound }
+				r.repo.searching = func(context.Context, string) error { return github.ErrNotFound }
 			}
 			r.repo.push(map[string]string{"README.md": "first"})
 			r.repo.answers = []answer{{landed: true, err: github.ErrUncertain}}
@@ -412,7 +419,7 @@ func TestAPublishWaitsForTheSearchForItsCommit(t *testing.T) {
 		repo, m := newRepo(t, sandboxFiles(t)), &memory{}
 		repo.answers = []answer{{landed: true, err: github.ErrUncertain}}
 		searches := 0
-		repo.searching = func(context.Context) error {
+		repo.searching = func(context.Context, string) error {
 			if searches++; searches <= c.refusals {
 				return &github.Error{Call: "GET /x", Status: 502}
 			}
@@ -435,14 +442,44 @@ func TestAPublishWaitsForTheSearchForItsCommit(t *testing.T) {
 	}
 }
 
-// Once GitHub may have made a commit, nobody is told that nothing was published.
+// Once GitHub may have made a commit, nobody is told that nothing was published,
+// whatever fails next.
 func TestALostAnswerIsNotToldAsNothingPublished(t *testing.T) {
-	repo, m := newRepo(t, sandboxFiles(t)), &memory{}
-	repo.answers = []answer{{err: github.ErrUncertain}}
-	p := recordedIn(repo, m)
-	p.wait = func(context.Context, int) error { m.refuse = errors.New("no connection"); return nil }
-	if _, err := p.Publish(t.Context(), sandbox, price(t), anyone); !errors.Is(err, ErrBusy) || errors.Is(err, ErrNotRecorded) {
-		t.Errorf("Publish: %v, want ErrBusy alone", err)
+	down := &github.Error{Call: "GET /x", Status: 404}
+	for name, c := range map[string]struct {
+		landed bool
+		then   func(*fakeRepo, *memory, *Publisher)
+		// found tells that the Publish finds its commit in the end.
+		found bool
+	}{
+		"main can't be read once":   {true, func(r *fakeRepo, _ *memory, _ *Publisher) { r.unread = 1; r.failure = down }, true},
+		"main can't be read":        {true, func(r *fakeRepo, _ *memory, _ *Publisher) { r.unread = 100; r.failure = down }, false},
+		"the content can't be read": {false, func(r *fakeRepo, _ *memory, _ *Publisher) { r.noFiles = down }, false},
+		"no record":                 {false, func(_ *fakeRepo, m *memory, _ *Publisher) { m.refuse = errors.New("no connection") }, false},
+		"a refusal":                 {false, func(r *fakeRepo, _ *memory, _ *Publisher) { r.answers = []answer{{err: down}} }, false},
+		"no time left":              {true, nil, false},
+	} {
+		repo, m := newRepo(t, sandboxFiles(t)), &memory{}
+		repo.answers = []answer{{landed: c.landed, err: github.ErrUncertain}}
+		p := recordedIn(repo, m)
+		waits := 0
+		p.wait = func(context.Context, int) error {
+			if c.then == nil {
+				return context.DeadlineExceeded
+			}
+			if waits++; waits == 1 {
+				c.then(repo, m, p)
+			}
+			return nil
+		}
+		published, err := p.Publish(t.Context(), sandbox, price(t), anyone)
+		if c.found {
+			if err != nil || published.SHA != repo.head || repo.made != 1 {
+				t.Errorf("%s: Publish = %+v, %v, made %d, want its one commit", name, published, err, repo.made)
+			}
+		} else if !errors.Is(err, ErrUntold) || errors.Is(err, ErrNotRecorded) || errors.Is(err, down) {
+			t.Errorf("%s: Publish: %v, want ErrUntold alone", name, err)
+		}
 	}
 }
 
@@ -516,7 +553,7 @@ func TestSettlesGoesOnWhileGitHubIsSlowOrRefuses(t *testing.T) {
 
 		// It never answers the first search, and refuses the second.
 		var searches atomic.Int32
-		repo.searching = func(ctx context.Context) error {
+		repo.searching = func(ctx context.Context, _ string) error {
 			switch searches.Add(1) {
 			case 1:
 				<-ctx.Done()
@@ -555,52 +592,46 @@ func TestSettlesGoesOnWhileGitHubIsSlowOrRefuses(t *testing.T) {
 
 func TestOneAttemptHoldsUpNoOther(t *testing.T) {
 	other := site.Site{ID: "bakery", Repository: site.Repository{Owner: "RMYPG", Name: "bakery"}}
-	for name, c := range map[string]struct {
-		// first is what the first search of the sandbox's does.
-		first func(context.Context) error
-		// ended are the attempts that end in the first round, by their place,
-		// and then those of the second.
-		ended []int
-	}{
-		"refused": {func(context.Context) error { return errors.New("no answer") }, []int{2, 1, 2, 1}},
-		// The Site's time is up, and the next Site has its own. In the next
-		// round the other attempt goes first.
-		"slow": {func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }, []int{2, 2, 1}},
+	// What the search for the sandbox's oldest attempt does every time.
+	for name, first := range map[string]func(context.Context) error{
+		"refused": func(context.Context) error { return errors.New("no answer") },
+		"slow":    func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() },
 	} {
 		synctest.Test(t, func(t *testing.T) {
 			broken, fine := newRepo(t, sandboxFiles(t)), newRepo(t, sandboxFiles(t))
-			searches := 0
-			broken.searching = func(ctx context.Context) error {
-				// The first attempt's, in either round.
-				if searches++; searches == 1 || ctx.Err() == nil && searches == 4 {
-					return c.first(ctx)
-				}
-				return ctx.Err()
-			}
+			oldest := broken.head
+			broken.push(map[string]string{"README.md": "first"})
 			m := &siteMemory{}
 			for i, slug := range []string{"edity-sandbox", "edity-sandbox", "bakery", "gone"} {
-				m.open = append(m.open, access.OpenAttempt{ID: uuid.New(), Slugs: []string{slug, slug + "-before"}, Parent: broken.head, Started: time.Now().Add(time.Duration(i-10) * time.Hour)})
+				parent := map[string]string{"edity-sandbox": broken.head, "bakery": fine.head}[slug]
+				if i == 0 {
+					parent = oldest
+				}
+				m.open = append(m.open, access.OpenAttempt{ID: uuid.New(), Slugs: []string{slug, slug + "-before"}, Parent: parent, Started: time.Now().Add(time.Duration(i-10) * time.Hour)})
+			}
+			broken.searching = func(ctx context.Context, base string) error {
+				if base == oldest {
+					return first(ctx)
+				}
+				return ctx.Err()
 			}
 			for _, r := range []*fakeRepo{broken, fine} {
 				r.push(map[string]string{"README.md": "later"})
 			}
-			p := New(func(r site.Repository) Repository {
+			s := newSettler(New(func(r site.Repository) Repository {
 				if r.Name == "bakery" {
 					return fine
 				}
 				return broken
-			}, botLogin, m, slog.New(slog.DiscardHandler))
+			}, botLogin, m, slog.New(slog.DiscardHandler)))
 			start := time.Now()
 
-			for round := range 2 {
-				p.settle(t.Context(), []site.Site{sandbox, other}, round)
+			// The other goes first every second round, and ends at its second.
+			for range 4 {
+				s.settle(t.Context(), []site.Site{sandbox, other})
 			}
 
-			var want []uuid.UUID
-			for _, i := range c.ended {
-				want = append(want, m.open[i].ID)
-			}
-			if !slices.Equal(m.ended, want) || time.Since(start) > 2*lookTimeout {
+			if want := []uuid.UUID{m.open[2].ID, m.open[1].ID}; !slices.Equal(m.ended, want) || time.Since(start) > 4*lookTimeout {
 				t.Errorf("%s: ended %v in %v, want %v", name, m.ended, time.Since(start), want)
 			}
 		})
@@ -613,8 +644,13 @@ type siteMemory struct {
 	ended []uuid.UUID
 }
 
-func (m *siteMemory) OpenAttempts(context.Context, time.Duration) ([]access.OpenAttempt, error) {
-	return m.open, nil
+func (m *siteMemory) OpenAttempts(context.Context, time.Duration) (open []access.OpenAttempt, err error) {
+	for _, o := range m.open {
+		if !slices.Contains(m.ended, o.ID) {
+			open = append(open, o)
+		}
+	}
+	return open, nil
 }
 
 func (m *siteMemory) AttemptFailed(_ context.Context, id uuid.UUID) error {

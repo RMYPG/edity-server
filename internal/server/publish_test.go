@@ -214,6 +214,7 @@ func TestWhatAPublishThatCommittedNothingAnswers(t *testing.T) {
 		"no main":             {err: fmt.Errorf("GET /repos/RMYPG/edity-sandbox/git/ref/heads/main: %w", github.ErrNotFound), status: http.StatusInternalServerError},
 		"a refused App":       {err: &github.Error{Call: "createCommitOnBranch", Status: 200, Message: "Resource not accessible by integration"}, status: http.StatusInternalServerError},
 		"main kept moving":    {err: publish.ErrBusy, status: http.StatusServiceUnavailable, retryAfter: "10"},
+		"a lost answer":       {err: fmt.Errorf("%w, and then: no connection", publish.ErrUntold), status: http.StatusServiceUnavailable, retryAfter: "10"},
 		"a rate limit":        {err: &github.Error{Call: "GET /x", Status: 403, RetryAfter: 1500 * time.Millisecond}, status: http.StatusServiceUnavailable, retryAfter: "2"},
 		"GitHub down":         {err: &github.Error{Call: "GET /x", Status: 502}, status: http.StatusServiceUnavailable},
 		"no answer":           {err: github.ErrUncertain, status: http.StatusServiceUnavailable},

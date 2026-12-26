@@ -162,7 +162,8 @@ func (h *publishHandler) report(ctx context.Context, s site.Site, published publ
 	}
 }
 
-// fail answers a Publish that committed nothing.
+// fail answers a Publish that committed nothing, or that can't tell whether it
+// did.
 func (h *publishHandler) fail(w http.ResponseWriter, r *http.Request, s site.Site, err error) {
 	var (
 		inConflict *publish.ConflictsError
@@ -191,6 +192,9 @@ func (h *publishHandler) fail(w http.ResponseWriter, r *http.Request, s site.Sit
 	case errors.As(err, &broken), errors.Is(err, github.ErrNotInstalled), errors.Is(err, github.ErrNotFound):
 		// No main, or the App can't see the repository.
 		http.Error(w, "The Site repository can't be published as it is: the Developer has to fix it.", http.StatusInternalServerError)
+	case errors.Is(err, publish.ErrUntold):
+		w.Header().Set("Retry-After", seconds(busyRetry))
+		http.Error(w, "GitHub did not tell whether the Publish was made: publish again in a moment, and nothing is published twice.", http.StatusServiceUnavailable)
 	case errors.Is(err, publish.ErrBusy):
 		w.Header().Set("Retry-After", seconds(busyRetry))
 		http.Error(w, "The Site repository's main kept moving: publish again in a moment.", http.StatusServiceUnavailable)
