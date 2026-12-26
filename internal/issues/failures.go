@@ -40,7 +40,8 @@ func (r *Reporter) ReportFailure(ctx context.Context, s site.Site, f progress.Fa
 }
 
 // failureText says what failed, for which Publish, and where to see the
-// run, or what the rollout status service said.
+// run, or what the rollout status service said. It names nobody: an issue
+// outlives an erased Person. The who command tells who published.
 func failureText(f progress.Failure) string {
 	var b strings.Builder
 	what := "was not released"
@@ -59,7 +60,7 @@ func failureText(f progress.Failure) string {
 		fmt.Fprintf(&b, "\n\nThe Publish is %s.", f.SHA)
 		return b.String()
 	}
-	fmt.Fprintf(&b, "\n\n%s published %s in %s, which changed:\n", escape(m.Client), code(m.Page), f.SHA)
+	fmt.Fprintf(&b, "\n\nThe Publish of %s is %s, which changed:\n", code(m.Page), f.SHA)
 	for _, path := range m.Changed {
 		fmt.Fprintf(&b, "\n- %s", code(path))
 	}

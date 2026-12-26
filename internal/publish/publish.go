@@ -8,17 +8,26 @@
 // A Publish writes only the page's content file and package.json (V4), and
 // nothing it commits breaks the Field definitions at the commit it goes on
 // (N3).
+//
+// Each attempt at a commit is recorded before GitHub is asked for it, and its
+// commit says nothing of the Client but the attempt's random identifier. An
+// attempt whose answer was lost is found again by that identifier alone, never
+// by what a commit holds or by when it was made, which could be another
+// person's (attempts.go).
 package publish
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"uuid"
 
+	"github.com/RMYPG/edity-server/internal/access"
 	"github.com/RMYPG/edity-server/internal/content"
 	"github.com/RMYPG/edity-server/internal/fields"
 	"github.com/RMYPG/edity-server/internal/github"
@@ -29,9 +38,9 @@ import (
 // branch is the branch every Publish commits on (ADR-0003).
 const branch = "main"
 
-// attempts is how many times a Publish reads main and commits on it before
+// tries is how many times a Publish reads main and commits on it before
 // it gives up, when main moves in between each time.
-const attempts = 3
+const tries = 3
 
 // A Repository is a Site repository, as the publisher App reads and writes
 // it. *github.Repo is one.
@@ -42,7 +51,11 @@ type Repository interface {
 	// CreateCommit returns github.ErrStale or github.ErrUncertain as
 	// *github.Repo does.
 	CreateCommit(ctx context.Context, c github.NewCommit) (string, error)
-	GitCommit(ctx context.Context, sha string) (github.GitCommit, error)
+	// Since returns every commit head has and base has not, and
+	// github.ErrNotAfter when head does not come after base.
+	Since(ctx context.Context, base, head string) ([]github.GitCommit, error)
+	// LastRewrite returns when branch was last force pushed, or the zero time.
+	LastRewrite(ctx context.Context, branch string) (time.Time, error)
 	// Commits returns the newest commits from ref back that change the
 	// file at path, newest first.
 	Commits(ctx context.Context, ref, path string) ([]github.GitCommit, error)
@@ -52,15 +65,20 @@ type Repository interface {
 type Publisher struct {
 	repository func(site.Repository) Repository
 	bot        func(context.Context) (string, error)
+	attempts   Attempts
+	logger     *slog.Logger
 	// wait pauses before a Publish reads main again.
 	wait func(ctx context.Context, attempt int) error
 }
 
 // New returns a Publisher that reaches a Site's repository through
 // repository, and tells its own commits by their author, the login bot
-// returns: the publisher App's.
-func New[R Repository](repository func(site.Repository) R, bot func(context.Context) (string, error)) *Publisher {
-	return &Publisher{repository: func(r site.Repository) Repository { return repository(r) }, bot: bot, wait: backOff}
+// returns: the publisher App's. It records each attempt in attempts.
+func New[R Repository](repository func(site.Repository) R, bot func(context.Context) (string, error), attempts Attempts, logger *slog.Logger) *Publisher {
+	return &Publisher{
+		repository: func(r site.Repository) Repository { return repository(r) }, bot: bot,
+		attempts: attempts, logger: logger, wait: backOff,
+	}
 }
 
 // backOff waits a little longer before each new attempt.
@@ -77,16 +95,25 @@ func backOff(ctx context.Context, attempt int) error {
 
 // A Client is the person who publishes, as Edity knows them.
 type Client struct {
-	// Name is what they are called, which the commit's Edity-Client trailer
-	// carries.
+	// Name is what they are called. No commit or issue carries it.
 	Name string
 	// Locale is the Client's locale, which the Editor's language follows (N6).
 	Locale string
 }
 
+// An Author is who publishes, and for whom.
+type Author struct {
+	// Site is the Site's identifier in Edity's database.
+	Site  uuid.UUID
+	Actor access.Actor
+	// Organization is the one the Actor publishes for, and Member their place
+	// in it.
+	Organization, Member uuid.UUID
+}
+
 // Authorize tells whether the Client may publish Changes that write kinds of
-// Field, by returning nil. Publish gives up with any error it returns.
-type Authorize func(ctx context.Context, kinds []fields.Kind) error
+// Field, and as whom. Publish gives up with any error it returns.
+type Authorize func(ctx context.Context, kinds []fields.Kind) (Author, error)
 
 // A Draft is the Changes a Client publishes on one page.
 type Draft struct {
@@ -185,9 +212,13 @@ func (e *BrokenError) Unwrap() error { return e.Reason }
 // ErrBusy is a Publish that main kept moving under.
 var ErrBusy = errors.New("main moved each time the Publish went to commit")
 
-// Publish publishes d on s for client. It returns a *ConflictsError, a
-// *ViolationsError or a *BrokenError when it commits nothing for those
-// reasons. When main moves between reading it and committing, it reads main
+// ErrNotRecorded is a Publish that committed nothing because the database
+// didn't take the record of it.
+var ErrNotRecorded = errors.New("the Publish could not be recorded")
+
+// Publish publishes d on s for the Client authorize knows. It returns a
+// *ConflictsError, a *ViolationsError or a *BrokenError when it commits nothing
+// for those reasons. When main moves between reading it and committing, it reads main
 // again and starts over, and gives up with ErrBusy after a few attempts:
 // it never commits on a HEAD it did not read.
 //
@@ -202,21 +233,22 @@ var ErrBusy = errors.New("main moved each time the Publish went to commit")
 // valid, just before it commits or answers with a Publish. From then on the
 // Publish is under way: starting over asks again only if the Field definitions
 // moved too, and a Change now writes a kind that authorize was not asked about.
-func (p *Publisher) Publish(ctx context.Context, s site.Site, d Draft, client Client, authorize Authorize) (Published, error) {
+//
+// Each commit it asks GitHub for is an attempt of its own, recorded first. When
+// GitHub's answer is lost, it looks for the commit before it tries again, and
+// leaves what it can't tell to Settles.
+func (p *Publisher) Publish(ctx context.Context, s site.Site, d Draft, authorize Authorize) (Published, error) {
 	if err := d.Check(); err != nil {
 		return Published{}, err
 	}
-	trailer := trailerValue(client.Name)
-	if trailer == "" {
-		return Published{}, errors.New("a Client with no name")
-	}
 	repo := p.repository(s.Repository)
-	// unsure is a commit GitHub may have made without telling.
-	var unsure *plan
+	// open are the attempts whose answers were lost.
+	var open []attempt
+	var author Author
 	var authorized []fields.Kind
-	for attempt := 0; attempt < attempts; attempt++ {
-		if attempt > 0 {
-			if err := p.wait(ctx, attempt); err != nil {
+	for try := range tries {
+		if try > 0 {
+			if err := p.wait(ctx, try); err != nil {
 				return Published{}, err
 			}
 		}
@@ -224,17 +256,15 @@ func (p *Publisher) Publish(ctx context.Context, s site.Site, d Draft, client Cl
 		if err != nil {
 			return Published{}, err
 		}
-		if unsure != nil {
-			if published, ok := landed(ctx, repo, head, unsure); ok {
-				return published, nil
-			}
+		if published, ok := p.lookFor(ctx, repo, head, open); ok {
+			return published, nil
 		}
-		pl, err := p.prepare(ctx, repo, head, d, trailer)
+		pl, err := p.prepare(ctx, repo, head, d)
 		if err != nil {
 			return Published{}, err
 		}
 		if slices.ContainsFunc(pl.kinds, func(k fields.Kind) bool { return !slices.Contains(authorized, k) }) {
-			if err := authorize(ctx, pl.kinds); err != nil {
+			if author, err = authorize(ctx, pl.kinds); err != nil {
 				return Published{}, err
 			}
 			authorized = append(authorized, pl.kinds...)
@@ -242,49 +272,45 @@ func (p *Publisher) Publish(ctx context.Context, s site.Site, d Draft, client Cl
 		if pl.done != nil {
 			return *pl.done, nil
 		}
+		a, err := p.start(ctx, pl, author)
+		if err != nil {
+			return Published{}, err
+		}
 		sha, err := repo.CreateCommit(ctx, pl.commit)
 		switch {
 		case err == nil:
+			p.landed(ctx, a.id, sha)
 			return pl.published(sha), nil
+		case errors.Is(err, github.ErrUncertain):
+			open = append(open, a)
 		case errors.Is(err, github.ErrStale):
 			// Main moved, or GitHub has yet to see it where Head read it.
-		case errors.Is(err, github.ErrUncertain):
-			unsure = pl
+			p.failed(ctx, a.id)
 		default:
+			p.failed(ctx, a.id)
 			return Published{}, err
 		}
 	}
-	if unsure != nil {
-		if head, err := repo.Head(ctx, branch); err == nil {
-			if published, ok := landed(ctx, repo, head, unsure); ok {
-				return published, nil
-			}
+	if len(open) == 0 {
+		return Published{}, ErrBusy
+	}
+	if head, err := repo.Head(ctx, branch); err == nil {
+		if published, ok := p.lookFor(ctx, repo, head, open); ok {
+			return published, nil
 		}
-		return Published{}, fmt.Errorf("%w: GitHub did not tell whether it made the last commit", ErrBusy)
 	}
-	return Published{}, ErrBusy
-}
-
-// landed tells whether head is the commit of pl, which GitHub made without
-// telling.
-func landed(ctx context.Context, repo Repository, head string, pl *plan) (Published, bool) {
-	if head == pl.commit.Parent {
-		return Published{}, false
-	}
-	c, err := repo.GitCommit(ctx, head)
-	if err != nil || len(c.Parents) != 1 || c.Parents[0] != pl.commit.Parent ||
-		strings.TrimSpace(c.Message) != strings.TrimSpace(pl.commit.Message) {
-		return Published{}, false
-	}
-	return pl.published(head), true
+	return Published{}, fmt.Errorf("%w: GitHub did not tell whether it made a commit", ErrBusy)
 }
 
 // A plan is the commit a Publish makes on one HEAD, or, when it has
 // nothing to commit, the Publish it answers with instead.
 type plan struct {
 	// kinds are what the Changes write, merged or not, each once.
-	kinds     []fields.Kind
+	kinds []fields.Kind
+	// commit has its message once the attempt has its identifier.
 	commit    github.NewCommit
+	page      string
+	merged    []string
 	version   release.Version
 	conflicts []string
 	done      *Published
@@ -295,7 +321,7 @@ func (pl *plan) published(sha string) Published {
 }
 
 // prepare reads the page at head and works out the commit d makes on it.
-func (p *Publisher) prepare(ctx context.Context, repo Repository, head string, d Draft, trailer string) (*plan, error) {
+func (p *Publisher) prepare(ctx context.Context, repo Repository, head string, d Draft) (*plan, error) {
 	contentPath := "src/content/" + d.Page + ".json"
 	file, err := readFile(ctx, repo, contentPath, head)
 	if err != nil {
@@ -401,14 +427,15 @@ func (p *Publisher) prepare(ctx context.Context, repo Repository, head string, d
 	return &plan{
 		kinds: kinds,
 		commit: github.NewCommit{
-			Branch:  branch,
-			Parent:  head,
-			Message: message(d.Page, merged, trailer),
+			Branch: branch,
+			Parent: head,
 			Files: []github.File{
 				{Path: contentPath, Contents: page.Format()},
 				{Path: "package.json", Contents: bumped},
 			},
 		},
+		page:      d.Page,
+		merged:    merged,
 		version:   version,
 		conflicts: conflicts,
 	}, nil
@@ -453,45 +480,64 @@ func readFile(ctx context.Context, repo Repository, path, ref string) ([]byte, e
 	return b, err
 }
 
-// message is the commit message: the paths of the Changes that merged, and
-// the Edity-Client trailer last, which Git reads as a trailer.
-func message(page string, paths []string, client string) string {
+// message is the commit message: the paths of the Changes that merged, and the
+// attempt's identifier last, in a trailer as Git reads them.
+func message(page string, paths []string, attempt uuid.UUID) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "content: publish %s\n\nChanged:\n", page)
 	for _, path := range paths {
 		fmt.Fprintf(&b, "- %s\n", path)
 	}
-	fmt.Fprintf(&b, "\nEdity-Client: %s", client)
+	fmt.Fprintf(&b, "\n%s: %s", trailer, attempt)
 	return b.String()
 }
+
+const (
+	trailer = "Edity-Publication"
+	// oldTrailer named the Client. Commits made before trailer have it.
+	oldTrailer = "Edity-Client"
+)
 
 // A Message is what the commit message of a Publish says.
 type Message struct {
 	Page string
 	// Changed are the paths of the Changes that merged.
 	Changed []string
-	// Client is the name in the Edity-Client trailer.
-	Client string
+	// Attempt is the identifier in the Edity-Publication trailer, or nil in an
+	// old message, which names the Client instead. Anyone can write one in a
+	// commit of their own, so it tells nothing by itself.
+	Attempt *uuid.UUID
 }
 
-// ParseMessage reads the commit message of a Publish, as Publish writes it.
-// It returns false for any other message.
+// ParseMessage reads the commit message of a Publish, as Publish writes it or
+// used to. It returns false for any other message.
 func ParseMessage(m string) (Message, bool) {
 	headline, rest, _ := strings.Cut(m, "\n\n")
 	page, ok := strings.CutPrefix(headline, "content: publish ")
 	if !ok || !pageName.MatchString(page) {
 		return Message{}, false
 	}
-	i := strings.LastIndex(rest, "\n\nEdity-Client: ")
-	if i < 0 {
+	list, last, _ := cutLast(strings.TrimRight(rest, "\n"), "\n\n")
+	name, value, ok := strings.Cut(last, ": ")
+	if !ok || value == "" || strings.Contains(value, "\n") {
 		return Message{}, false
 	}
-	list, ok := strings.CutPrefix(rest[:i], "Changed:\n")
-	client := strings.TrimRight(rest[i+len("\n\nEdity-Client: "):], "\n")
-	if !ok || client == "" || strings.Contains(client, "\n") {
+	msg := Message{Page: page}
+	switch name {
+	case trailer:
+		id, err := uuid.Parse(value)
+		if err != nil {
+			return Message{}, false
+		}
+		msg.Attempt = &id
+	case oldTrailer:
+	default:
 		return Message{}, false
 	}
-	msg := Message{Page: page, Client: client}
+	list, ok = strings.CutPrefix(list, "Changed:\n")
+	if !ok {
+		return Message{}, false
+	}
 	for line := range strings.SplitSeq(list, "\n") {
 		path, ok := strings.CutPrefix(line, "- ")
 		if !ok || path == "" {
@@ -502,9 +548,11 @@ func ParseMessage(m string) (Message, bool) {
 	return msg, true
 }
 
-// trailerValue is name on one line, which a trailer's value is.
-func trailerValue(name string) string {
-	return strings.Join(strings.FieldsFunc(name, func(r rune) bool {
-		return r < 0x20 || r == 0x7F || r == ' ' || r == '\u0085' || r == ' ' || r == ' '
-	}), " ")
+// cutLast is strings.Cut at the last sep.
+func cutLast(s, sep string) (before, after string, found bool) {
+	i := strings.LastIndex(s, sep)
+	if i < 0 {
+		return s, "", false
+	}
+	return s[:i], s[i+len(sep):], true
 }

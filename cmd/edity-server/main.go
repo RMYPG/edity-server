@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -69,11 +70,12 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	publishes := publish.New(repository, publisher.BotLogin, people, logger)
 	services := server.Services{
 		Sessions:  zitadel,
 		Access:    people,
 		Login:     zitadel,
-		Publisher: publish.New(repository, publisher.BotLogin),
+		Publisher: publishes,
 		Reporter:  reporter,
 		Tracker:   tracker,
 	}
@@ -84,18 +86,18 @@ func run(ctx context.Context, logger *slog.Logger) error {
 
 	// A failed Publish is reported to the Developer even when no Client
 	// asks for its progress (V6).
-	sweeping, stopSweeping := context.WithCancel(ctx)
-	defer stopSweeping()
-	swept := make(chan struct{})
-	go func() {
-		defer close(swept)
-		tracker.Sweeps(sweeping, cfg.Sites.Sites(), progress.SweepPeriod, logger)
-	}()
+	working, stopWorking := context.WithCancel(ctx)
+	defer stopWorking()
+	var background sync.WaitGroup
+	background.Go(func() { tracker.Sweeps(working, cfg.Sites.Sites(), progress.SweepPeriod, logger) })
+	// Who made a commit whose answer was lost is found out later, also by a
+	// server that started since.
+	background.Go(func() { publishes.Settles(working, cfg.Sites.Sites(), publish.SettlePeriod) })
 
 	select {
 	case err := <-served:
-		stopSweeping()
-		<-swept
+		stopWorking()
+		background.Wait()
 		return err
 	case <-ctx.Done():
 	}
@@ -103,7 +105,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err = srv.Shutdown(shutdown)
-	<-swept
+	background.Wait()
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}

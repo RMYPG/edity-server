@@ -438,8 +438,12 @@ func TestASessionKnowsWhoLoggedIn(t *testing.T) {
 		t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusAccepted, rec.Body)
 	}
 
-	if got := lt.published.clients[0].Name; got != ana.Name {
-		t.Errorf("the Client's name = %q, want %q", got, ana.Name)
+	want := publish.Author{
+		Site: lt.sandbox.SiteID, Actor: access.Actor{ID: lt.sandbox.AdministratorID},
+		Organization: lt.sandbox.OrganizationID, Member: lt.sandbox.MemberID,
+	}
+	if got := lt.published.authors[0]; got != want {
+		t.Errorf("published as %+v, want %+v", got, want)
 	}
 }
 
