@@ -14,11 +14,17 @@
 //     base64
 //   - EDITY_SITE_STATUS_URL, the address of the platform's rollout status
 //     service, which tells whether each Site runs a Release
+//
+// The subcommands read only what they need, EDITY_ZITADEL_ISSUER and:
+//
+//   - EDITY_DATABASE_URL, the address of Edity's database, with the role to
+//     connect as
 package config
 
 import (
 	"bytes"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -34,6 +40,7 @@ import (
 
 	"github.com/RMYPG/edity-server/internal/login"
 	"github.com/RMYPG/edity-server/internal/site"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // maxServiceKeyFile bounds the read of a service user's key file, which is
@@ -108,16 +115,8 @@ func Load(getenv func(string) string) (Config, error) {
 		return err
 	})
 	read("EDITY_ZITADEL_ISSUER", func(issuer string) error {
-		if !isIssuer(issuer) {
-			return errors.New("not an https URL")
-		}
-		// OIDC compares the issuer exactly, and Zitadel's has no trailing
-		// slash, so every login would fail.
-		if strings.HasSuffix(issuer, "/") {
-			return errors.New("ends with a slash, which Zitadel's issuer does not")
-		}
 		cfg.Zitadel.Issuer = issuer
-		return nil
+		return checkIssuer(issuer)
 	})
 	read("EDITY_ZITADEL_CLIENT_ID", func(id string) error {
 		cfg.Zitadel.ClientID = id
@@ -163,6 +162,65 @@ func Load(getenv func(string) string) (Config, error) {
 	return cfg, nil
 }
 
+// Issuer returns EDITY_ZITADEL_ISSUER, checked as Load checks it: the same
+// setting, so that a command finds the accounts that people log in with.
+func Issuer(getenv func(string) string) (string, error) {
+	issuer := getenv("EDITY_ZITADEL_ISSUER")
+	if issuer == "" {
+		return "", errors.New("EDITY_ZITADEL_ISSUER: not set")
+	}
+	if err := checkIssuer(issuer); err != nil {
+		return "", fmt.Errorf("EDITY_ZITADEL_ISSUER: %w", err)
+	}
+	return issuer, nil
+}
+
+// Database returns how to connect to the database of EDITY_DATABASE_URL. It
+// doesn't connect. Its error never quotes the URL, which holds a password.
+func Database(getenv func(string) string) (*pgxpool.Config, error) {
+	address := getenv("EDITY_DATABASE_URL")
+	if address == "" {
+		return nil, errors.New("EDITY_DATABASE_URL: not set")
+	}
+	cfg, err := parseDatabase(address)
+	if err != nil {
+		return nil, fmt.Errorf("EDITY_DATABASE_URL: %w", err)
+	}
+	return cfg, nil
+}
+
+// parseDatabase reads the URL of a PostgreSQL database that the server can
+// trust: with its certificate verified, or on the same machine, as in the
+// tests.
+func parseDatabase(address string) (*pgxpool.Config, error) {
+	// Parsed here first, since the error of a URL that isn't one quotes it.
+	u, err := url.Parse(address)
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
+		return nil, errors.New("not a postgres:// URL")
+	}
+	cfg, err := pgxpool.ParseConfig(address)
+	if err != nil {
+		// What is wrong, without the URL that pgx puts before it.
+		if cause := errors.Unwrap(err); cause != nil {
+			err = cause
+		} else {
+			err = errors.New("not a PostgreSQL URL")
+		}
+		return nil, err
+	}
+	trusted := func(host string, tls *tls.Config) bool {
+		return strings.HasPrefix(host, "/") || site.IsLoopback(host) || tls != nil && !tls.InsecureSkipVerify
+	}
+	ok := trusted(cfg.ConnConfig.Host, cfg.ConnConfig.TLSConfig)
+	for _, other := range cfg.ConnConfig.Fallbacks {
+		ok = ok && trusted(other.Host, other.TLSConfig)
+	}
+	if !ok {
+		return nil, errors.New("does not verify the server's certificate, which takes sslmode=verify-full")
+	}
+	return cfg, nil
+}
+
 func readSites(path string) (*site.Registry, error) {
 	data, err := os.ReadFile(path) //nolint:gosec // The Developer chooses the path.
 	if err != nil {
@@ -179,6 +237,18 @@ func parseAppID(text string) (int64, error) {
 		return 0, errors.New("not a GitHub App ID")
 	}
 	return id, nil
+}
+
+func checkIssuer(issuer string) error {
+	if !isIssuer(issuer) {
+		return errors.New("not an https URL")
+	}
+	// OIDC compares the issuer exactly, and Zitadel's has no trailing slash, so
+	// every login would fail.
+	if strings.HasSuffix(issuer, "/") {
+		return errors.New("ends with a slash, which Zitadel's issuer does not")
+	}
+	return nil
 }
 
 // isIssuer tells whether text is the URL of an OIDC issuer the server can
