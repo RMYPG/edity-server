@@ -414,10 +414,13 @@ func TestSitesListsEachSiteByName(t *testing.T) {
 
 func TestWithoutAnAnswerTheAnswerIsNo(t *testing.T) {
 	w, ana, site := allowed(t)
-	empty := postgrestest.New(t)
+	empty := postgrestest.Migrated(t)
+	if _, err := empty.Connect(t, database.Owner).Exec(t.Context(), "DROP SCHEMA public CASCADE"); err != nil {
+		t.Fatal(err)
+	}
 	for name, a := range map[string]*access.Access{
 		"no server":             open(t, "postgres://edity_runtime@/edity?host="+t.TempDir()),
-		"no database":           open(t, strings.Replace(empty.URL(database.Runtime), "/test_", "/missing_", 1)),
+		"no database":           open(t, strings.Replace(empty.URL(database.Runtime), "/test-", "/missing-", 1)),
 		"no tables":             open(t, empty.URL(database.Runtime)),
 		"a database that hangs": blocked(t, w),
 	} {

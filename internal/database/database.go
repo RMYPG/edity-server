@@ -1,10 +1,10 @@
 // Package database holds the tables of Edity's own database, which say who may
 // do what on which Site, and brings a database up to date with them.
 //
-// The tables only ever gain: a migration adds tables, rows or nullable columns
-// and never takes away or changes what is there, so that the previous image of
-// the server still runs on the new tables. A migration that was released is
-// never edited.
+// The database only ever gains: a migration adds tables, rows, nullable columns
+// or rights and never takes away or changes what is there, so that the previous
+// image of the server still runs on the new tables. A migration that was
+// released is never edited.
 package database
 
 import (
