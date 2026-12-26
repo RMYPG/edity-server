@@ -437,6 +437,15 @@ func TestCreateCommitTellsWhenItCannotTell(t *testing.T) {
 		"an error without a type": func(w http.ResponseWriter, _ map[string]any) {
 			writeJSON(w, http.StatusOK, map[string]any{"errors": []map[string]any{{"message": "Something went wrong while executing your query."}}})
 		},
+		"an error of a type nobody knows": func(w http.ResponseWriter, _ map[string]any) {
+			writeJSON(w, http.StatusOK, map[string]any{"errors": []map[string]any{{"type": "INTERNAL", "message": "Something broke"}}})
+		},
+		"a commit it doesn't show": func(w http.ResponseWriter, _ map[string]any) {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"data":   map[string]any{"createCommitOnBranch": map[string]any{"commit": nil}},
+				"errors": []map[string]any{{"type": "FORBIDDEN", "message": "one field"}},
+			})
+		},
 		"no commit": func(w http.ResponseWriter, _ map[string]any) {
 			writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"createCommitOnBranch": nil}})
 		},
@@ -478,8 +487,8 @@ func TestSinceReadsEveryPageAndTellsWhoGitHubVerified(t *testing.T) {
 	f, app := newFake(t)
 	repo := app.Repo("RMYPG", "edity-sandbox")
 	const bot = "edity-publisher[bot]"
-	listed := func(sha string, login any, verified bool) map[string]any {
-		c := map[string]any{"sha": sha, "author": nil, "commit": map[string]any{
+	listed := func(sha string, login any, committer string, verified bool) map[string]any {
+		c := map[string]any{"sha": sha, "author": nil, "committer": map[string]any{"login": committer}, "parents": []any{map[string]any{"sha": "of " + sha}}, "commit": map[string]any{
 			"message": "of " + sha, "author": map[string]any{"name": bot}, "verification": map[string]any{"verified": verified},
 		}}
 		if login != nil {
@@ -491,23 +500,24 @@ func TestSinceReadsEveryPageAndTellsWhoGitHubVerified(t *testing.T) {
 		return map[string]any{"status": status, "total_commits": total, "commits": commits}
 	}
 	f.compared = map[string]any{
-		"base...head?per_page=100&page=1":    page("ahead", 4, listed("c1", bot, true), listed("c2", bot, false)),
-		"base...head?per_page=100&page=2":    page("ahead", 4, listed("c3", nil, true), listed("c4", "someone", true)),
+		"base...head?per_page=100&page=1":    page("ahead", 5, listed("c1", bot, "web-flow", true), listed("c2", bot, "web-flow", false)),
+		"base...head?per_page=100&page=2":    page("ahead", 5, listed("c3", nil, "web-flow", true), listed("c4", "someone", "web-flow", true), listed("c5", bot, "someone", true)),
 		"base...base?per_page=100&page=1":    page("identical", 0),
-		"base...other?per_page=100&page=1":   page("diverged", 1, listed("c1", bot, true)),
+		"base...other?per_page=100&page=1":   page("diverged", 1, listed("c1", bot, "web-flow", true)),
 		"base...older?per_page=100&page=1":   page("behind", 0),
-		"base...missing?per_page=100&page=1": page("ahead", 2, listed("c1", bot, true)),
+		"base...missing?per_page=100&page=1": page("ahead", 2, listed("c1", bot, "web-flow", true)),
 		"base...missing?per_page=100&page=2": page("ahead", 2),
 	}
 
 	got, err := repo.Since(t.Context(), "base", "head")
-	if err != nil || len(got) != 4 {
-		t.Fatalf("Since = %+v, %v, want 4 commits", got, err)
+	if err != nil || len(got) != 5 {
+		t.Fatalf("Since = %+v, %v, want 5 commits", got, err)
 	}
-	for i, verified := range []string{bot, "", "", "someone"} {
+	// The last is signed by someone who wrote the App as its author.
+	for i, madeFor := range []string{bot, "", "", "someone", ""} {
 		sha := fmt.Sprintf("c%d", i+1)
-		if got[i].SHA != sha || got[i].Message != "of "+sha || got[i].Author != bot || got[i].Verified != verified {
-			t.Errorf("commit %d is %+v, want %s verified as %q", i, got[i], sha, verified)
+		if got[i].SHA != sha || got[i].Message != "of "+sha || got[i].Author != bot || got[i].MadeFor != madeFor || !slices.Equal(got[i].Parents, []string{"of " + sha}) {
+			t.Errorf("commit %d is %+v, want %s made for %q", i, got[i], sha, madeFor)
 		}
 	}
 	if got, err := repo.Since(t.Context(), "base", "base"); err != nil || len(got) != 0 {
@@ -526,25 +536,37 @@ func TestSinceReadsEveryPageAndTellsWhoGitHubVerified(t *testing.T) {
 	}
 }
 
-func TestLastRewriteIsTheNewestForcePush(t *testing.T) {
-	const query = "activity_type=force_push&per_page=1&ref=refs%2Fheads%2Fmain"
+func TestLastRewriteIsTheNewestThatCanTakeCommitsAway(t *testing.T) {
 	f, app := newFake(t)
 	repo := app.Repo("RMYPG", "edity-sandbox")
+	at := func(hour int) []any {
+		return []any{map[string]any{"timestamp": time.Date(2026, 10, 29, hour, 0, 0, 0, time.UTC)}}
+	}
 	for name, c := range map[string]struct {
-		pushes any
-		want   time.Time
-		fails  bool
+		forced, deleted, created any
+		// want is the hour, and 0 is never.
+		want  int
+		fails bool
 	}{
-		"never":      {pushes: []any{}},
-		"once":       {pushes: []any{map[string]any{"timestamp": "2026-10-29T11:59:00Z", "activity_type": "force_push"}}, want: time.Date(2026, 10, 29, 11, 59, 0, 0, time.UTC)},
-		"no time":    {pushes: []any{map[string]any{}}, fails: true},
-		"no answers": {fails: true},
+		"never":         {[]any{}, []any{}, []any{}, 0, false},
+		"a force push":  {at(3), []any{}, at(1), 3, false},
+		"a deletion":    {at(3), at(4), at(1), 4, false},
+		"a new main":    {[]any{}, at(4), at(5), 5, false},
+		"without times": {[]any{map[string]any{}}, []any{}, []any{}, 0, true},
+		"no answer":     {[]any{}, []any{}, nil, 0, true},
 	} {
 		f.mu.Lock()
-		f.pushes = map[string]any{query: c.pushes}
+		f.pushes = map[string]any{}
+		for activity, answer := range map[string]any{"force_push": c.forced, "branch_deletion": c.deleted, "branch_creation": c.created} {
+			f.pushes["activity_type="+activity+"&per_page=1&ref=refs%2Fheads%2Fmain"] = answer
+		}
 		f.mu.Unlock()
-		if got, err := repo.LastRewrite(t.Context(), "main"); !got.Equal(c.want) || (err != nil) != c.fails {
-			t.Errorf("%s: LastRewrite = %v, %v, want %v", name, got, err, c.want)
+		var want time.Time
+		if c.want > 0 {
+			want = time.Date(2026, 10, 29, c.want, 0, 0, 0, time.UTC)
+		}
+		if got, err := repo.LastRewrite(t.Context(), "main"); !got.Equal(want) || (err != nil) != c.fails {
+			t.Errorf("%s: LastRewrite = %v, %v, want %v", name, got, err, want)
 		}
 	}
 }

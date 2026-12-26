@@ -373,10 +373,11 @@ type GitCommit struct {
 	Author string
 	// Committed is when it was committed.
 	Committed time.Time
-	// Verified is the login of the account that GitHub verified made it, or
-	// "" when it verified none. Anyone can write another's name as Author. Only
-	// Since tells it.
-	Verified string
+	// MadeFor is the login of the account that GitHub itself made and signed
+	// the commit for, or "" for any other commit. Author proves nothing: anyone
+	// can write another's name there, and a verified signature is only the
+	// committer's. Only Since tells it.
+	MadeFor string
 }
 
 // GitCommit returns the commit sha, or ErrNotFound when the repository has
@@ -441,6 +442,10 @@ func (r *Repo) Commits(ctx context.Context, ref, path string) ([]GitCommit, erro
 // ErrNotAfter is a commit that does not come after another.
 var ErrNotAfter = errors.New("the commit does not come after the other")
 
+// ownCommitter is the login of GitHub's own account, which commits and signs
+// what is made through its website and its API.
+const ownCommitter = "web-flow"
+
 // Since returns every commit that head has and base has not, oldest first,
 // however many there are. When head does not come after base, as when the
 // branch was rewritten, it returns ErrNotAfter. Both are full shas, so the
@@ -456,6 +461,12 @@ func (r *Repo) Since(ctx context.Context, base, head string) ([]GitCommit, error
 				Author *struct {
 					Login string `json:"login"`
 				} `json:"author"`
+				Committer *struct {
+					Login string `json:"login"`
+				} `json:"committer"`
+				Parents []struct {
+					SHA string `json:"sha"`
+				} `json:"parents"`
 				Commit struct {
 					Message string `json:"message"`
 					Author  struct {
@@ -476,8 +487,11 @@ func (r *Repo) Since(ctx context.Context, base, head string) ([]GitCommit, error
 		}
 		for _, l := range compared.Commits {
 			c := GitCommit{SHA: l.SHA, Message: l.Commit.Message, Author: l.Commit.Author.Name}
-			if l.Commit.Verification.Verified && l.Author != nil {
-				c.Verified = l.Author.Login
+			for _, p := range l.Parents {
+				c.Parents = append(c.Parents, p.SHA)
+			}
+			if l.Commit.Verification.Verified && l.Author != nil && l.Committer != nil && l.Committer.Login == ownCommitter {
+				c.MadeFor = l.Author.Login
 			}
 			commits = append(commits, c)
 		}
@@ -490,21 +504,30 @@ func (r *Repo) Since(ctx context.Context, base, head string) ([]GitCommit, error
 	}
 }
 
-// LastRewrite returns when branch was last force pushed, which can take commits
-// away from it, or the zero time when it never was.
+// LastRewrite returns when something last happened to branch that can take
+// commits away from it, or the zero time when nothing did: a force push, or
+// that it was deleted or created again.
 func (r *Repo) LastRewrite(ctx context.Context, branch string) (time.Time, error) {
-	var pushes []struct {
-		Timestamp time.Time `json:"timestamp"`
+	var last time.Time
+	for _, activity := range []string{"force_push", "branch_deletion", "branch_creation"} {
+		var newest []struct {
+			Timestamp time.Time `json:"timestamp"`
+		}
+		query := url.Values{"ref": {"refs/heads/" + branch}, "activity_type": {activity}, "per_page": {"1"}}
+		if err := r.get(ctx, "/repos/"+r.path("activity")+"?"+query.Encode(), &newest); err != nil {
+			return time.Time{}, err
+		}
+		if len(newest) == 0 {
+			continue
+		}
+		if newest[0].Timestamp.IsZero() {
+			return time.Time{}, fmt.Errorf("%s: GitHub did not tell when the last %s of %s was", r, activity, branch)
+		}
+		if newest[0].Timestamp.After(last) {
+			last = newest[0].Timestamp
+		}
 	}
-	// The newest comes first.
-	query := url.Values{"ref": {"refs/heads/" + branch}, "activity_type": {"force_push"}, "per_page": {"1"}}
-	if err := r.get(ctx, "/repos/"+r.path("activity")+"?"+query.Encode(), &pushes); err != nil || len(pushes) == 0 {
-		return time.Time{}, err
-	}
-	if pushes[0].Timestamp.IsZero() {
-		return time.Time{}, fmt.Errorf("%s: GitHub did not tell when %s was force pushed", r, branch)
-	}
-	return pushes[0].Timestamp, nil
+	return last, nil
 }
 
 // request is one call to GitHub.

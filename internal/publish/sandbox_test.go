@@ -177,8 +177,8 @@ func publishAndRelease(t *testing.T, repo *github.Repo, p *publish.Publisher, s 
 		t.Errorf("the commit message lacks the Field or the trailer:\n%s", commit.Commit.Message)
 	}
 	since, err := repo.Since(ctx, head, published.SHA)
-	if err != nil || len(since) != 1 || since[0].SHA != published.SHA || since[0].Verified != bot || since[0].Message != commit.Commit.Message {
-		t.Errorf("since %s there is %+v, %v, want the commit, verified as %s's", head, since, err, bot)
+	if err != nil || len(since) != 1 || since[0].SHA != published.SHA || since[0].MadeFor != bot || !slices.Equal(since[0].Parents, []string{head}) || since[0].Message != commit.Commit.Message {
+		t.Errorf("since %s there is %+v, %v, want the commit, made for %s", head, since, err, bot)
 	}
 	if _, err := repo.LastRewrite(ctx, "main"); err != nil {
 		t.Errorf("whether main was rewritten: %v", err)
