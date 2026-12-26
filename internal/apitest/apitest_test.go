@@ -76,7 +76,15 @@ func TestTheResponsesTheFileDescribesPass(t *testing.T) {
 		response response
 	}{
 		"a session": {
-			session, response{http.StatusOK, json, `{"name": "Ana", "locale": "es", "site": "edity-sandbox"}`},
+			session, response{http.StatusOK, json, `{"name": "Ana", "locale": "es", "site": "edity-sandbox", "permissions": ["view", "edit", "publish"]}`},
+		},
+		// What a newer server may add, which a client has to accept.
+		"a session with a Permission and a reason nobody knows yet": {
+			session, response{http.StatusOK, json, `{"name": "Ana", "locale": "es", "site": "edity-sandbox", "permissions": ["edit", "merge"], "reason": "too_late"}`},
+		},
+		"a refusal": {session, response{http.StatusForbidden, json, `{"reason": "paused", "locale": "es"}`}},
+		"a refusal for a reason nobody knows yet": {
+			session, response{http.StatusForbidden, json, `{"reason": "too_late", "locale": "es"}`},
 		},
 		"no session": {
 			request{method: http.MethodGet, target: "/_edity/api/session", signedOut: true},
@@ -142,15 +150,15 @@ func TestWhatTheFileLeavesOutFails(t *testing.T) {
 			"the 501 response is not one the OpenAPI file describes",
 		},
 		"a body without a required property": {
-			session, response{http.StatusOK, json, `{"name": "Ana", "locale": "es"}`},
+			session, response{http.StatusOK, json, `{"name": "Ana", "locale": "es", "permissions": ["edit"]}`},
 			"the 200 response is not one the OpenAPI file describes",
 		},
 		"a body with another property": {
-			session, response{http.StatusOK, json, `{"name": "Ana", "locale": "es", "site": "edity-sandbox", "role": "x"}`},
+			session, response{http.StatusOK, json, `{"name": "Ana", "locale": "es", "site": "edity-sandbox", "permissions": ["edit"], "role": "x"}`},
 			"the 200 response is not one the OpenAPI file describes",
 		},
 		"a body of another media type": {
-			session, response{http.StatusOK, text, `{"name": "Ana", "locale": "es", "site": "edity-sandbox"}`},
+			session, response{http.StatusOK, text, `{"name": "Ana", "locale": "es", "site": "edity-sandbox", "permissions": ["edit"]}`},
 			"the 200 response is not one the OpenAPI file describes",
 		},
 		"a limit the Editor does not know": {

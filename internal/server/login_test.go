@@ -9,6 +9,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -69,10 +70,12 @@ type loginTest struct {
 	// handler is the server, held to the OpenAPI file.
 	server, handler http.Handler
 
-	// people is what the server decides access with, and sql a connection that
+	// deciding is what the server asks at each request, until a test sets
+	// another: people, which also signs them in. sql is a connection that
 	// stays when nothing else can connect.
-	people *access.Access
-	sql    *pgx.Conn
+	deciding server.Access
+	people   *access.Access
+	sql      *pgx.Conn
 	// sandbox is what edity-sandbox was set up with, with ana as its
 	// Administrator, and fisioindoor what the other Site was, with someone else.
 	sandbox, fisioindoor access.SetupResult
@@ -91,7 +94,7 @@ func newLoginTest(t *testing.T) *loginTest {
 		published: &fakePublisher{published: publish.Published{SHA: "4f9d2c1a7b3e8f60d5a9c2b1e7f40386a5d1c9e2", Version: release.Version{1, 4, 3}}},
 		people:    access.New(pool), sql: db.Connect(t, postgrestest.Superuser),
 	}
-	lt.publisher = lt.published
+	lt.publisher, lt.deciding = lt.published, lt.people
 	lt.sandbox = lt.setUp("edity-sandbox", ana, access.View, access.Edit, access.Publish)
 	lt.fisioindoor = lt.setUp("fisioindoor", oidctest.Person{Subject: "1000", Name: "The Developer"})
 	lt.start()
@@ -135,6 +138,26 @@ func (lt *loginTest) permit(permissions ...access.Action) {
 	lt.exec("INSERT INTO grant_permission(grant_id, permission) SELECT $1, unnest($2::text[])", *lt.sandbox.GrantID, permissions)
 }
 
+// join makes ana a Member of fisioindoor's Organization too, who has permissions
+// on all its Sites.
+func (lt *loginTest) join(permissions ...access.Action) {
+	lt.t.Helper()
+	ana, org := lt.sandbox.AdministratorID, lt.fisioindoor.OrganizationID
+	lt.exec("INSERT INTO member(organization_id, id, actor_id) VALUES ($1, $2, $2)", org, ana)
+	lt.exec("INSERT INTO organization_access(id, organization_id, member_id, given_by) VALUES ($1, $2, $1, $1)", ana, org)
+	lt.exec("INSERT INTO organization_grant_permission(grant_id, permission) SELECT $1, unnest($2::text[])", ana, permissions)
+}
+
+// collaborate is join, once fisioindoor's Organization collaborates on
+// edity-sandbox, where its people may do everything.
+func (lt *loginTest) collaborate(permissions ...access.Action) {
+	lt.t.Helper()
+	org, on := lt.fisioindoor.OrganizationID, lt.sandbox.SiteID
+	lt.exec("INSERT INTO site_organization(organization_id, site_id, role) VALUES ($1, $2, 'collaborator')", org, on)
+	lt.exec("INSERT INTO permission_cap(organization_id, site_id, permission) SELECT $1, $2, name FROM permission", org, on)
+	lt.join(permissions...)
+}
+
 // database lets the server reach its database, or cuts it off.
 func (lt *loginTest) database(up bool) {
 	lt.t.Helper()
@@ -169,7 +192,7 @@ func (lt *loginTest) start() {
 		lt.t.Fatal(err)
 	}
 	lt.server = server.New(sites, slog.New(slog.NewJSONHandler(lt.logs, nil)), server.Services{
-		Sessions: zitadel, Access: lt.people, Login: zitadel, Publisher: lt.publisher, RateLimit: lt.limit,
+		Sessions: zitadel, Access: lt.deciding, Login: zitadel, Publisher: lt.publisher, RateLimit: lt.limit,
 		Tracker: &fakeTracker{progress: progress.Progress{Stage: progress.Validating, Version: release.Version{1, 4, 3}}},
 	})
 	lt.handler = apitest.Handler(lt.t, lt.server)
@@ -335,7 +358,7 @@ func TestALoginWithAccessSetsTheSessionAndTheMarker(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET session: status = %d, want 200: %s", rec.Code, rec.Body)
 	}
-	if want := `{"name":"Ana García","locale":"es","site":"edity-sandbox"}` + "\n"; rec.Body.String() != want {
+	if want := `{"name":"Ana García","locale":"es","site":"edity-sandbox","permissions":["view","edit","publish"]}` + "\n"; rec.Body.String() != want {
 		t.Errorf("session = %s, want %s", rec.Body, want)
 	}
 	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
@@ -499,9 +522,7 @@ func TestASessionIsOnlyForItsOwnSite(t *testing.T) {
 	lt := newLoginTest(t)
 	sealed := responseCookie(t, lt.browser("sandbox.example.com").logIn(ana, "/_edity/login"), "edity_session").Value
 	// Ana may do the same on the other Site, once she logs in there.
-	lt.exec("INSERT INTO member(organization_id, id, actor_id) VALUES ($1, $2, $2)", lt.fisioindoor.OrganizationID, lt.sandbox.AdministratorID)
-	lt.exec("INSERT INTO organization_access(id, organization_id, member_id, given_by) VALUES ($1, $2, $1, $1)", lt.sandbox.AdministratorID, lt.fisioindoor.OrganizationID)
-	lt.exec("INSERT INTO organization_grant_permission(grant_id, permission) SELECT $1, name FROM permission", lt.sandbox.AdministratorID)
+	lt.join(access.View, access.Edit, access.Publish)
 	if rec := lt.browser("fisioindoor.example.com").logIn(ana, "/_edity/login"); rec.Code != http.StatusSeeOther {
 		t.Fatalf("logging in on the other Site: status = %d: %s", rec.Code, rec.Body)
 	}
@@ -712,8 +733,8 @@ func TestALoginWithoutAFitNameGetsNoSession(t *testing.T) {
 
 			rec := b.logIn(ana, "/_edity/login")
 
-			if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "name") {
-				t.Errorf("status = %d, want %d and a word about the name: %s", rec.Code, http.StatusForbidden, rec.Body)
+			if rec.Code != http.StatusForbidden || !regexp.MustCompile("name .* Developer").MatchString(rec.Body.String()) {
+				t.Errorf("status = %d, want %d, and that the Developer has to fix the name: %s", rec.Code, http.StatusForbidden, rec.Body)
 			}
 			noSession(t, rec)
 			sessionEnded(t, b, rec)
@@ -969,7 +990,7 @@ func TestAClientWithNoLocaleInZitadelGetsTheSites(t *testing.T) {
 
 	rec := b.session()
 
-	if want := `{"name":"Ana García","locale":"en","site":"edity-sandbox"}` + "\n"; rec.Body.String() != want {
+	if want := `{"name":"Ana García","locale":"en","site":"edity-sandbox","permissions":["view","edit","publish"]}` + "\n"; rec.Body.String() != want {
 		t.Errorf("session = %s, want %s", rec.Body, want)
 	}
 }
