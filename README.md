@@ -121,6 +121,27 @@ The content file is written as Prettier formats JSON, keeping its keys' order an
 
 Each Site may publish ten times at once, and thirty times an hour after that.
 
+## Who may do what
+
+Edity keeps its own record of who may do what on which Site, in a PostgreSQL 18 database that belongs to this server. Its [spec](https://github.com/RMYPG/edity/blob/main/.scratch/edity-access/spec.md) says what an Organization, a Member, a Grant and a Permission cap are. **The server doesn't use it yet**: logins and Publishes still ask Zitadel for roles, as above, and serving needs no database.
+
+`internal/access` is the only code that reads or changes it. `Check` tells whether an Actor may do something on a Site, why not, and for which Organization. `Sites` lists the Sites they may do it on. Both read the database afresh each time, and an error means the database gave no answer: that is a 503, never a yes. The reasons, the first that applies in this order, are:
+
+| Reason | Means |
+| --- | --- |
+| `paused` | A pause is all that stops this person |
+| `permission_denied` | They have access, but not for this |
+| `expired` | Their access ended on its date |
+| `no_access` | They have none: removed, never given, or the Site or the Organization is closed |
+
+The commands are subcommands of the same binary, each in a file of its own in `cmd/edity-server`. They read `EDITY_DATABASE_URL`, a `postgres://` URL with the role to connect as. It needs `sslmode=verify-full`, unless the database is on the same machine. All but `migrate` read `EDITY_ZITADEL_ISSUER` too: an account is an issuer and a subject. Each prints its answer as JSON, and `-h` lists its flags.
+
+- `edity-server migrate`, as `edity_owner`, brings the tables up to date with `internal/database/migrations`. It can run twice at once, and with nothing to do. Whoever creates the database creates three roles first, `edity_owner`, which owns it, `edity_runtime` and `edity_command`, and the migrations give the last two their rights: the server and the commands can add to the history and to the names of Sites, and never change them.
+- `edity-server setup`, as `edity_command`, creates an Organization with its first Administrator, its Site and their Grant, or nothing at all. It starts with the Developer's own Person, who the history says did it, and asks for a reason.
+- `edity-server check`, as `edity_command`, tells whether a Person may `view`, `edit` or `publish` on a Site. It exits with 0 for a no as well, and with 1 when there is no answer.
+
+A migration only adds: tables, rows or nullable columns. The previous image then still runs on the new tables, and refuses what it doesn't know. A migration that was applied never changes, and `migrate` refuses one that did.
+
 ## Content files and Prettier
 
 A Site's CI runs `prettier --check`, so a content file the server writes has to be the one Prettier would write, or the Publish fails in CI (N3). The server does not run Prettier: `internal/content/format.go` ports what Prettier 3.9 does with a JSON file under its default options. It keeps a line break after each object's opening brace, puts a List on one line when it fits in 80 columns and else an Item per line, or as many numbers per line as fit, indents by 2 spaces and ends lines with `\n`. It measures a line as Prettier does, with Prettier's `getStringWidth` and its tables of emoji and East Asian wide characters, generated into `internal/content/emoji.go`.

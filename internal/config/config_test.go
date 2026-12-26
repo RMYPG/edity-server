@@ -368,3 +368,51 @@ func jsonKey(fields map[string]string) string {
 func pkcs1(key *rsa.PrivateKey) string {
 	return string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
 }
+
+func TestDatabaseReadsAnAddressItCanTrust(t *testing.T) {
+	for address, host := range map[string]string{
+		"postgres://edity_runtime:secret@db.example.com/edity?sslmode=verify-full": "db.example.com",
+		"postgresql://edity_runtime@127.0.0.1:5433/edity":                          "127.0.0.1",
+		"postgres://edity_runtime@/edity?host=/run/postgresql":                     "/run/postgresql",
+	} {
+		cfg, err := config.Database(getenv(map[string]string{"EDITY_DATABASE_URL": address}))
+		if err != nil || cfg.ConnConfig.Host != host || cfg.ConnConfig.User != "edity_runtime" || cfg.ConnConfig.Database != "edity" {
+			t.Errorf("%s: got %+v, %v", address, cfg, err)
+		}
+	}
+}
+
+func TestDatabaseRefusesAnAddressWithoutQuotingIt(t *testing.T) {
+	const unverified = "does not verify the server's certificate"
+	for address, want := range map[string]string{
+		"": "not set",
+		"postgres://edity:s3cret@db.example.com/edity":                                                 unverified,
+		"postgres://edity:s3cret@db.example.com/edity?sslmode=disable":                                 unverified,
+		"postgres://edity:s3cret@db.example.com/edity?sslmode=require":                                 unverified,
+		"postgres://edity:s3cret@localhost,db.example.com/edity":                                       unverified,
+		"postgres://edity:s3cret@db.example.com/edity?sslmode=s3cret-mode":                             "sslmode is invalid",
+		"postgres://edity:s3cret@db.example.com/edity?sslmode=verify-full&sslrootcert=/nowhere/ca.crt": "/nowhere/ca.crt",
+		"postgres://edity:s3cret@db.example.com:s3cret/edity":                                          "not a postgres:// URL",
+		"https://edity:s3cret@db.example.com/edity":                                                    "not a postgres:// URL",
+		"host=db.example.com password=s3cret":                                                          "not a postgres:// URL",
+	} {
+		_, err := config.Database(getenv(map[string]string{"EDITY_DATABASE_URL": address}))
+		if err == nil || !strings.HasPrefix(err.Error(), "EDITY_DATABASE_URL: ") || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("%s: got %v, want %q", address, err, want)
+		}
+	}
+}
+
+func TestIssuerIsCheckedAsLoadChecksIt(t *testing.T) {
+	for issuer, want := range map[string]string{
+		"https://zitadel.example.com":  "",
+		"":                             "not set",
+		"http://zitadel.example.com":   "not an https URL",
+		"https://zitadel.example.com/": "ends with a slash",
+	} {
+		got, err := config.Issuer(getenv(map[string]string{"EDITY_ZITADEL_ISSUER": issuer}))
+		if want == "" && (err != nil || got != issuer) || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("%q: got %q, %v, want the error %q", issuer, got, err, want)
+		}
+	}
+}

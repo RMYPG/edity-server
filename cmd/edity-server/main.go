@@ -1,4 +1,6 @@
 // Command edity-server is the one server behind every Site's /_edity/ routes.
+// With no argument it serves. Its subcommands, one per file, work on its
+// database.
 package main
 
 import (
@@ -23,6 +25,9 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 {
+		os.Exit(runCommand(os.Args[1:], os.Getenv, os.Stdout, os.Stderr))
+	}
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
