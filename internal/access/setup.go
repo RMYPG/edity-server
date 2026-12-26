@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 	"uuid"
 
 	"github.com/jackc/pgx/v5"
@@ -61,13 +62,8 @@ func (s Setup) check() error {
 		who     string
 		account Account
 	}{{"Developer", s.Developer}, {"Administrator", s.Administrator}} {
-		if person.account.Issuer == "" || person.account.Subject == "" {
-			errs = append(errs, fmt.Errorf("the %s's account needs an issuer and a subject", person.who))
-		}
-		// Nobody could sign in as this Person, and the Site's name would be
-		// used up.
-		if strings.Contains(person.account.Subject, "@") {
-			errs = append(errs, fmt.Errorf("the %s's subject is an address, not the account's ID", person.who))
+		if err := person.account.check(person.who); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	if strings.TrimSpace(s.Organization) == "" {
@@ -114,29 +110,11 @@ func (s Setup) run(ctx context.Context, tx pgx.Tx) (made SetupResult, err error)
 		e.actor, e.reason = made.DeveloperID, s.Reason
 		return recordDeveloper(ctx, tx, e)
 	}
-	// person sets id to the account's Person, who is created if there is none.
-	person := func(id *uuid.UUID, who string, account Account) error {
-		found, active, err := findPerson(ctx, tx, account.Issuer, account.Subject)
-		if err == nil && !active {
-			return fmt.Errorf("the %s's Person is disabled or erased", who)
-		}
-		if !errors.Is(err, ErrNoPerson) {
-			*id = found
-			return err
-		}
-		if strings.TrimSpace(account.Name) == "" || strings.Contains(account.Name, "@") {
-			return fmt.Errorf("the %s is new to Edity and needs a name, which can't be an address", who)
-		}
-		if *id, err = createPerson(ctx, tx, account); err != nil {
-			return err
-		}
-		return record(event{action: personCreated, affected: id})
-	}
 
-	if err := person(&made.DeveloperID, "Developer", s.Developer); err != nil {
+	if err := ensurePerson(ctx, tx, &made.DeveloperID, "Developer", s.Developer, record); err != nil {
 		return made, err
 	}
-	if err := person(&made.AdministratorID, "Administrator", s.Administrator); err != nil {
+	if err := ensurePerson(ctx, tx, &made.AdministratorID, "Administrator", s.Administrator, record); err != nil {
 		return made, err
 	}
 
@@ -206,6 +184,8 @@ type grant struct {
 	site        *uuid.UUID
 	givenBy     uuid.UUID
 	permissions []Action
+	// endsAt is when they end, or nil for never.
+	endsAt *time.Time
 }
 
 func (g *grant) give(ctx context.Context, tx pgx.Tx) (uuid.UUID, error) {
@@ -214,12 +194,12 @@ func (g *grant) give(ctx context.Context, tx pgx.Tx) (uuid.UUID, error) {
 	var err error
 	permissions := "INSERT INTO grant_permission(grant_id, permission) SELECT $1, unnest($2::text[])"
 	if g.site != nil {
-		_, err = tx.Exec(ctx, "INSERT INTO site_access(id, organization_id, site_id, member_id, given_by) VALUES ($1, $2, $3, $4, $5)",
-			id, g.organization, *g.site, g.member, g.givenBy)
+		_, err = tx.Exec(ctx, "INSERT INTO site_access(id, organization_id, site_id, member_id, given_by, ends_at) VALUES ($1, $2, $3, $4, $5, $6)",
+			id, g.organization, *g.site, g.member, g.givenBy, g.endsAt)
 	} else {
 		permissions = "INSERT INTO organization_grant_permission(grant_id, permission) SELECT $1, unnest($2::text[])"
-		_, err = tx.Exec(ctx, "INSERT INTO organization_access(id, organization_id, member_id, given_by) VALUES ($1, $2, $3, $4)",
-			id, g.organization, g.member, g.givenBy)
+		_, err = tx.Exec(ctx, "INSERT INTO organization_access(id, organization_id, member_id, given_by, ends_at) VALUES ($1, $2, $3, $4, $5)",
+			id, g.organization, g.member, g.givenBy, g.endsAt)
 	}
 	if err != nil {
 		return id, err

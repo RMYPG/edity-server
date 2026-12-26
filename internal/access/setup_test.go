@@ -201,7 +201,7 @@ func TestSetUpCreatesNothingWhenItIsRefused(t *testing.T) {
 		"a Site name used before":  {func(s *access.Setup) { s.Site = "before" }, access.ErrNameTaken.Error()},
 		"an unnamed Administrator": {func(s *access.Setup) { s.Administrator.Name = "" }, "the Administrator is new to Edity and needs a name"},
 		"an address as a name":     {func(s *access.Setup) { s.Administrator.Name = "luis@example.com" }, "can't be an address"},
-		"a disabled Administrator": {func(s *access.Setup) { s.Administrator.Subject = "eva" }, "the Administrator's Person is disabled"},
+		"a disabled Administrator": {func(s *access.Setup) { s.Administrator.Subject = "eva" }, "the Administrator is disabled"},
 	} {
 		s := shop()
 		s.Developer = access.Account{Issuer: issuer, Subject: "dev2", Name: "Dev Two"}
@@ -241,9 +241,10 @@ func (c *lossy) Read(b []byte) (int, error) {
 	return n, err
 }
 
-func TestSetUpNeverSaysNothingHappenedWhenItCanNotKnow(t *testing.T) {
-	db := postgrestest.Migrated(t)
-	cfg, err := pgxpool.ParseConfig(db.URL(database.Command))
+// openLossy is open on a connection that never brings the answer to COMMIT.
+func openLossy(t *testing.T, address string) *access.Access {
+	t.Helper()
+	cfg, err := pgxpool.ParseConfig(address)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,8 +257,13 @@ func TestSetUpNeverSaysNothingHappenedWhenItCanNotKnow(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
+	return access.New(pool)
+}
 
-	_, err = access.New(pool).SetUp(t.Context(), shop())
+func TestSetUpNeverSaysNothingHappenedWhenItCanNotKnow(t *testing.T) {
+	db := postgrestest.Migrated(t)
+
+	_, err := openLossy(t, db.URL(database.Command)).SetUp(t.Context(), shop())
 
 	if !errors.Is(err, access.ErrUnknownOutcome) || strings.Contains(err.Error(), "nothing was set up") {
 		t.Errorf("got %v, want ErrUnknownOutcome alone", err)

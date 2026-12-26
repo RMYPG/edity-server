@@ -51,6 +51,19 @@ const (
 	memberAdded         = "member_added"
 	siteCreated         = "site_created"
 	grantGiven          = "grant_given"
+
+	grantChanged           = "grant_changed"
+	grantRemoved           = "grant_removed"
+	memberRemoved          = "member_removed"
+	administratorAppointed = "administrator_appointed"
+	administratorReplaced  = "administrator_replaced"
+	organizationRecovered  = "organization_recovered"
+	organizationPaused     = "organization_paused"
+	organizationResumed    = "organization_resumed"
+	sitePaused             = "site_paused"
+	siteResumed            = "site_resumed"
+	siteRenamed            = "site_renamed"
+	personErased           = "person_erased"
 )
 
 // event is a line of history: what one change did. It identifies everyone and
@@ -106,6 +119,18 @@ type Account struct {
 	Name string
 }
 
+// check refuses an account that nobody could sign in with. who says whose it
+// is.
+func (a Account) check(who string) error {
+	if a.Issuer == "" || a.Subject == "" {
+		return fmt.Errorf("the %s's account needs an issuer and a subject", who)
+	}
+	if strings.Contains(a.Subject, "@") {
+		return fmt.Errorf("the %s's subject is an address, not the account's ID", who)
+	}
+	return nil
+}
+
 // ErrNoPerson is an account that is no Person's.
 var ErrNoPerson = errors.New("no Person has this account")
 
@@ -114,6 +139,7 @@ var ErrNoSite = errors.New("no Site has this address name")
 
 // querier is the pool or a transaction.
 type querier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
@@ -145,8 +171,12 @@ func findPerson(ctx context.Context, db querier, issuer, subject string) (id uui
 func (a *Access) FindSite(ctx context.Context, slug string) (uuid.UUID, error) {
 	ctx, cancel := context.WithTimeout(ctx, a.timeout)
 	defer cancel()
+	return findSite(ctx, a.db, slug)
+}
+
+func findSite(ctx context.Context, db querier, slug string) (uuid.UUID, error) {
 	var id uuid.UUID
-	err := a.db.QueryRow(ctx, "SELECT site_id FROM site_slug WHERE slug = $1", slug).Scan(&id)
+	err := db.QueryRow(ctx, "SELECT site_id FROM site_slug WHERE slug = $1", slug).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return uuid.UUID{}, ErrNoSite
 	}
@@ -168,4 +198,24 @@ func createPerson(ctx context.Context, tx pgx.Tx, account Account) (uuid.UUID, e
 	_, err := tx.Exec(ctx, "INSERT INTO identity_account(id, issuer, subject, person_id) VALUES ($1, $2, $3, $4)",
 		uuid.New(), account.Issuer, account.Subject, id)
 	return id, err
+}
+
+// ensurePerson sets id to the account's Person, who is created, and recorded,
+// if there is none. It refuses one who can't do anything any more.
+func ensurePerson(ctx context.Context, tx pgx.Tx, id *uuid.UUID, who string, account Account, record func(event) error) error {
+	found, active, err := findPerson(ctx, tx, account.Issuer, account.Subject)
+	if err == nil && !active {
+		return fmt.Errorf("the %s is disabled or erased", who)
+	}
+	if !errors.Is(err, ErrNoPerson) {
+		*id = found
+		return err
+	}
+	if strings.TrimSpace(account.Name) == "" || strings.Contains(account.Name, "@") {
+		return fmt.Errorf("the %s is new to Edity and needs a name, which can't be an address", who)
+	}
+	if *id, err = createPerson(ctx, tx, account); err != nil {
+		return err
+	}
+	return record(event{action: personCreated, affected: id})
 }
