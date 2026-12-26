@@ -22,6 +22,8 @@ Run the checks CI runs, the Go, OpenAPI and workflow linters and the tests, with
 mise run ci
 ```
 
+Tests that need a database run on a real PostgreSQL, which mise installs too: each package's tests start their own, on a Unix socket in a temporary directory, and it stops with them. It needs no Docker and refuses to run as root.
+
 `mise run dev` starts the server on `localhost:8080` with the `dev` secrets of the `edity` Infisical project, which it reads as your own Infisical user: log in once with `infisical login`. It serves the Sites in [`sites.dev.json`](sites.dev.json), where `edity-sandbox` answers on `localhost`. It listens on loopback only. Until those secrets hold Zitadel's values, the placeholders in `mise.toml` let it start, and `/_edity/login` answers 503. Until they hold `EDITY_ZITADEL_PROJECT_ID` and `EDITY_ZITADEL_SERVICE_KEY` as well, every Publish answers 503. The `zitadelOrganizationId` in `sites.dev.json` is a placeholder, so nobody can log in until it is an organization of the Zitadel instance those secrets name. Until they hold an `EDITY_SESSION_KEY`, the key is a new random one on each run, so sessions end when the server restarts. The rollout status service answers only inside the cluster, so `EDITY_SITE_STATUS_URL` is a placeholder in `mise.toml` too, and the progress of a released Publish answers 503.
 
 `mise run check:sandbox` publishes on `RMYPG/edity-sandbox` for real, with the same secrets: it changes a Field, waits for the Release, and puts it back, so it makes two commits on the sandbox's `main` and two Releases. It also checks that a Conflict and a broken Limit commit nothing. It takes as long as two runs of the sandbox's CI, and is not part of `mise run ci`.
