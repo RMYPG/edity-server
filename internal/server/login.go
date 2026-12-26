@@ -51,7 +51,7 @@ func (h *loginHandler) finish(w http.ResponseWriter, r *http.Request) {
 		if refused.NoSites {
 			message = "You have no Sites yet."
 		}
-		writeRefusal(w, message, refused.Reason)
+		http.Error(w, message+" ("+string(refused.Reason)+")", http.StatusForbidden)
 	case errors.Is(err, login.ErrUnfitName):
 		h.refused(r, s, err)
 		http.Error(w, "Your account has no name that can be shown to other people: the Developer has to fix it.", http.StatusForbidden)
@@ -76,25 +76,54 @@ func (h *loginHandler) logout(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// refusals say each Reason a login is refused for in words, since the answer is
+// a page that whoever logged in reads. The code after them is for the Developer
+// they tell.
+var refusals = map[access.Reason]string{
+	access.PermissionDenied: "You have access to this Site, but not to view it.",
+	access.Expired:          "Your access to this Site has ended.",
+	access.NoAccess:         "You have no access to this Site.",
+	login.WrongAccount:      "This account is not one of Edity's: log in with another.",
+	login.EmailUnverified:   "Your email address is not confirmed yet. Confirm it, then log in again.",
+}
+
 // session answers GET /_edity/api/session. The Editor asks before it starts, so
-// it is for those who may edit.
+// it is for those who may edit, and tells the others why they may not. Whoever
+// may edit but not publish learns that here too.
 func (h *loginHandler) session(w http.ResponseWriter, r *http.Request) {
 	s, _ := site.FromContext(r.Context())
 	if !getFromSite(r, s) {
 		http.Error(w, "The request does not come from the Site's own origin.", http.StatusForbidden)
 		return
 	}
-	who, ok := h.gate.enter(w, r, s, access.Edit)
+	who, ok := h.gate.session(w, r, s)
 	if !ok {
+		return
+	}
+	may, err := h.gate.access.CheckAll(r.Context(), who.Actor, who.Site)
+	if err != nil {
+		h.gate.refuse(w, r, s, &deniedError{err: err})
 		return
 	}
 	// It tells who this browser is logged in as, so no cache may keep it.
 	w.Header().Set("Cache-Control", "no-store")
+	if !may.Edit.Allowed {
+		h.gate.logRefused(r, s, may.Edit.Reason)
+		// The Editor has no session to take the language from.
+		writeJSON(w, http.StatusForbidden, struct {
+			Reason access.Reason `json:"reason"`
+			Locale string        `json:"locale"`
+		}{may.Edit.Reason, who.Client.Locale})
+		return
+	}
 	writeJSON(w, http.StatusOK, struct {
-		Name   string `json:"name"`
-		Locale string `json:"locale"`
-		Site   string `json:"site"`
-	}{who.Client.Name, who.Client.Locale, s.ID})
+		Name        string          `json:"name"`
+		Locale      string          `json:"locale"`
+		Site        string          `json:"site"`
+		Permissions []access.Action `json:"permissions"`
+		// Reason is why they may not publish, and left out when they may.
+		Reason access.Reason `json:"reason,omitempty"`
+	}{who.Client.Name, who.Client.Locale, s.ID, may.Allowed(), may.Publish.Reason})
 }
 
 // refused logs why a login got no session.
