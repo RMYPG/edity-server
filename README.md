@@ -157,8 +157,9 @@ Until there are screens, the Developer manages access with these commands, as `e
 | Give an Administrator to an Organization that has none left | `recover -organization $ID -subject 123` |
 | See Organizations, Sites, Members and Grants, or what one Person has | `show`, `show -organization $ID`, `show -subject 123` |
 
+- A flag given twice is refused, and nothing is done: several Sites or Permissions go in one flag, with commas.
 - A command does all of its work or none, and the changes of access run one at a time. When the database doesn't confirm a change, the command says that it can't tell: look with `show` before trying again.
-- The answer lists the events the command left and, when it was about a Person, what access they have now. It names nobody, because logs would outlive an erased Person. `show` does print the names of Organizations.
+- The answer lists the events the command left and, when it was about a Person, what access they have now. It names nobody, because logs would outlive an erased Person. `show` does print the names of Organizations and, unless it is about one Person, the IDs of their Members' accounts, so don't keep its output in logs.
 - `grant` makes the Person a Member if they aren't one, and `grant`, `appoint` and `recover` create the Person if `-name` says what to call them. Grants add up. What a Collaborator's Person was given beyond the Owner's cap is listed under `limited_by_owner`.
 - `revoke -sites` takes from the Grants on those Sites, and `-all-sites` from those on all Sites, so the other kind can still allow the same: the answer shows it. The Person stays a Member.
 - An Organization keeps at least one Administrator who is enabled and wasn't erased. To replace the last one, `appoint` the next and then `remove` them. `recover` is for an Organization that has none left, and makes the ones who can't act plain Members.

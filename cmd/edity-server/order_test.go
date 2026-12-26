@@ -2,12 +2,9 @@ package main
 
 import (
 	"encoding/json"
-	"flag"
-	"slices"
 	"strings"
 	"testing"
 
-	"github.com/RMYPG/edity-server/internal/access"
 	"github.com/RMYPG/edity-server/internal/database"
 	"github.com/RMYPG/edity-server/internal/postgrestest"
 )
@@ -107,17 +104,5 @@ func TestACommandThatChangesAccessSaysWhatIsWrong(t *testing.T) {
 		if status != c.status || answer != nil || !strings.Contains(stderr, c.want) {
 			t.Errorf("%s: exits %d with %v and %q, want %d and %q", args, status, answer, stderr, c.status, c.want)
 		}
-	}
-}
-
-func TestSitesCanBeNamedInOneFlagOrSeveral(t *testing.T) {
-	flags := flag.NewFlagSet("", flag.ContinueOnError)
-	var scope access.Scope
-	declareScope(flags, &scope, "")
-
-	err := flags.Parse([]string{"-sites", "shop, bakery", "-sites", "annex"})
-
-	if err != nil || !slices.Equal(scope.Sites, []string{"shop", "bakery", "annex"}) {
-		t.Errorf("got %q, %v, want the three", scope.Sites, err)
 	}
 }
