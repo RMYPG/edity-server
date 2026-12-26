@@ -21,6 +21,7 @@ import (
 	"github.com/RMYPG/edity-server/internal/content"
 	"github.com/RMYPG/edity-server/internal/fields"
 	"github.com/RMYPG/edity-server/internal/github"
+	"github.com/RMYPG/edity-server/internal/login"
 	"github.com/RMYPG/edity-server/internal/publish"
 	"github.com/RMYPG/edity-server/internal/release"
 	"github.com/RMYPG/edity-server/internal/site"
@@ -28,7 +29,7 @@ import (
 
 // A Publisher publishes a Draft on a Site. *publish.Publisher is one.
 type Publisher interface {
-	Publish(ctx context.Context, s site.Site, d publish.Draft, client publish.Client, authorize publish.Authorize) (publish.Published, error)
+	Publish(ctx context.Context, s site.Site, d publish.Draft, authorize publish.Authorize) (publish.Published, error)
 }
 
 // A Reporter reports to the Developer the commits a Publish ships that are
@@ -98,14 +99,14 @@ func (h *publishHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), publishTimeout)
 	defer cancel()
-	authorize := func(ctx context.Context, kinds []fields.Kind) error {
-		return h.gate.check(ctx, who, access.Publish, access.Changes{Site: who.Site, Kinds: kinds})
+	authorize := func(ctx context.Context, kinds []fields.Kind) (publish.Author, error) {
+		return h.authorize(ctx, who, kinds)
 	}
 	// What the Changes write is known only once the Site repository is read,
 	// and the Publisher asks again then. Until there is a kind of Field that
 	// takes another Permission than a text's, whoever can't publish a text can
 	// publish nothing, and is refused before they cost the Site anything.
-	if err := authorize(ctx, []fields.Kind{fields.Field}); err != nil {
+	if _, err := authorize(ctx, []fields.Kind{fields.Field}); err != nil {
 		h.gate.refuse(w, r, s, err)
 		return
 	}
@@ -115,7 +116,7 @@ func (h *publishHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	published, err := h.publisher.Publish(ctx, s, draft, who.Client, authorize)
+	published, err := h.publisher.Publish(ctx, s, draft, authorize)
 	if err != nil {
 		h.fail(w, r, s, err)
 		return
@@ -136,6 +137,21 @@ func (h *publishHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// authorize tells for whom who may publish Changes that write kinds of Field
+// now, or returns a *deniedError.
+func (h *publishHandler) authorize(ctx context.Context, who login.Session, kinds []fields.Kind) (publish.Author, error) {
+	d, err := h.gate.access.Check(ctx, who.Actor, access.Publish, access.Changes{Site: who.Site, Kinds: kinds})
+	switch {
+	case err != nil:
+		return publish.Author{}, &deniedError{err: err}
+	case !d.Allowed:
+		return publish.Author{}, &deniedError{reason: d.Reason}
+	case d.OrganizationID == nil || d.MemberID == nil:
+		return publish.Author{}, &deniedError{err: errors.New("it was not told for which Organization")}
+	}
+	return publish.Author{Site: who.Site, Actor: who.Actor, Organization: *d.OrganizationID, Member: *d.MemberID}, nil
+}
+
 // report reports the Developer commits that published ships, if any.
 func (h *publishHandler) report(ctx context.Context, s site.Site, published publish.Published) {
 	ctx, cancel := context.WithTimeout(ctx, reportTimeout)
@@ -146,7 +162,8 @@ func (h *publishHandler) report(ctx context.Context, s site.Site, published publ
 	}
 }
 
-// fail answers a Publish that committed nothing.
+// fail answers a Publish that committed nothing, or that can't tell whether it
+// did.
 func (h *publishHandler) fail(w http.ResponseWriter, r *http.Request, s site.Site, err error) {
 	var (
 		inConflict *publish.ConflictsError
@@ -175,9 +192,14 @@ func (h *publishHandler) fail(w http.ResponseWriter, r *http.Request, s site.Sit
 	case errors.As(err, &broken), errors.Is(err, github.ErrNotInstalled), errors.Is(err, github.ErrNotFound):
 		// No main, or the App can't see the repository.
 		http.Error(w, "The Site repository can't be published as it is: the Developer has to fix it.", http.StatusInternalServerError)
+	case errors.Is(err, publish.ErrUntold):
+		w.Header().Set("Retry-After", seconds(busyRetry))
+		http.Error(w, "GitHub did not tell whether the Publish was made: publish again in a moment, and nothing is published twice.", http.StatusServiceUnavailable)
 	case errors.Is(err, publish.ErrBusy):
 		w.Header().Set("Retry-After", seconds(busyRetry))
 		http.Error(w, "The Site repository's main kept moving: publish again in a moment.", http.StatusServiceUnavailable)
+	case errors.Is(err, publish.ErrNotRecorded):
+		http.Error(w, "The Publish can't be recorded for now, so nothing was published: publish again in a moment.", http.StatusServiceUnavailable)
 	default:
 		failedOnGitHub(w, err, "publish again")
 	}

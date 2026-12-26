@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -553,6 +554,8 @@ func TestARefusedPublishTakesNothingFromTheRateLimit(t *testing.T) {
 type repository struct {
 	files map[string]string
 	made  int
+	// committing runs before a commit is made.
+	committing func()
 }
 
 func (r *repository) Head(context.Context, string) (string, error) { return commit, nil }
@@ -565,13 +568,18 @@ func (r *repository) File(_ context.Context, path, _ string) ([]byte, error) {
 }
 
 func (r *repository) CreateCommit(context.Context, github.NewCommit) (string, error) {
+	if r.committing != nil {
+		r.committing()
+	}
 	r.made++
 	return "4f9d2c1a7b3e8f60d5a9c2b1e7f40386a5d1c9e2", nil
 }
 
-func (r *repository) GitCommit(context.Context, string) (github.GitCommit, error) {
-	return github.GitCommit{}, github.ErrNotFound
+func (r *repository) Since(context.Context, string, string) ([]github.GitCommit, error) {
+	return nil, github.ErrNotAfter
 }
+
+func (r *repository) LastRewrite(context.Context, string) (time.Time, error) { return time.Time{}, nil }
 
 func (r *repository) Commits(context.Context, string, string) ([]github.GitCommit, error) {
 	return nil, nil
@@ -604,7 +612,7 @@ func TestAPublishOfAKindOfFieldWithoutAPermissionIsRefused(t *testing.T) {
 					"additionalProperties": false, "properties": {"rows": ` + fmt.Sprintf(list, c.properties) + `}}`,
 			}}
 			lt := newLoginTest(t)
-			lt.publisher = realPublisher(repo)
+			lt.publisher = lt.realPublisher(repo)
 			lt.start()
 
 			rec := lt.loggedIn().send(http.MethodPost, "/_edity/api/publish", publishing(c.body))
@@ -617,6 +625,55 @@ func TestAPublishOfAKindOfFieldWithoutAPermissionIsRefused(t *testing.T) {
 	}
 }
 
-func realPublisher(repo *repository) *publish.Publisher {
-	return publish.New(func(site.Repository) *repository { return repo }, func(context.Context) (string, error) { return "bot", nil })
+func (lt *loginTest) realPublisher(repo *repository) *publish.Publisher {
+	return publish.New(func(site.Repository) *repository { return repo },
+		func(context.Context) (string, error) { return "bot", nil }, lt.people, slog.New(slog.DiscardHandler))
+}
+
+// From the browser to the record, through the real Publisher.
+func TestAPublishIsRecordedAsTheClientsForTheirOrganization(t *testing.T) {
+	const body = `{"page": "home", "changes": [{"path": "title", "before": "a", "after": "b"}]}`
+	pageOf := func() *repository {
+		return &repository{files: map[string]string{
+			"package.json":          `{"version": "1.0.0"}`,
+			"src/content/home.json": `{"title": "a"}`,
+			"src/content/home.schema.json": `{"$schema": "https://github.com/RMYPG/edity/contracts/v1/schema", "type": "object",
+				"additionalProperties": false, "properties": {"title": {"type": "string"}}}`,
+		}}
+	}
+	const sha = "4f9d2c1a7b3e8f60d5a9c2b1e7f40386a5d1c9e2"
+
+	t.Run("and stays theirs once they are erased", func(t *testing.T) {
+		lt := newLoginTest(t)
+		lt.publisher = lt.realPublisher(pageOf())
+		lt.start()
+		wantAnswer(t, "the Publish", lt.loggedIn().send(http.MethodPost, "/_edity/api/publish", publishing(body)), "202")
+
+		account := func(subject string) access.Account {
+			return access.Account{Issuer: lt.zitadel.Issuer(), Subject: subject}
+		}
+		// They were the only Administrator.
+		if _, err := lt.people.Appoint(t.Context(), access.Order{Developer: account("1000"), Reason: "a test"}, lt.sandbox.OrganizationID, access.Account{Issuer: lt.zitadel.Issuer(), Subject: "2000", Name: "Nuria"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := lt.people.Erase(t.Context(), access.Order{Developer: account("1000"), Reason: "a test"}, account(ana.Subject)); err != nil {
+			t.Fatal(err)
+		}
+		got, err := lt.people.AttemptOf(t.Context(), sha)
+		if err != nil || got.Person != lt.sandbox.AdministratorID || got.Organization != lt.sandbox.OrganizationID || got.Site != "edity-sandbox" {
+			t.Errorf("%s was made by %+v, %v, want ana for her Organization", sha, got, err)
+		}
+	})
+	t.Run("also when the database goes away as it commits", func(t *testing.T) {
+		lt := newLoginTest(t)
+		repo := pageOf()
+		repo.committing = func() { lt.database(false) }
+		lt.publisher = lt.realPublisher(repo)
+		lt.start()
+		wantAnswer(t, "the Publish", lt.loggedIn().send(http.MethodPost, "/_edity/api/publish", publishing(body)), "202")
+		lt.database(true)
+		if open, err := lt.people.OpenAttempts(t.Context(), 0); err != nil || len(open) != 1 {
+			t.Errorf("the open attempts are %+v, %v, want the one to link later", open, err)
+		}
+	})
 }

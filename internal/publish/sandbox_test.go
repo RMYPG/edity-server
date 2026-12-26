@@ -7,13 +7,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
+	"github.com/RMYPG/edity-server/internal/access"
 	"github.com/RMYPG/edity-server/internal/config"
 	"github.com/RMYPG/edity-server/internal/content"
 	"github.com/RMYPG/edity-server/internal/fields"
@@ -30,7 +33,7 @@ const releaseTimeout = 30 * time.Minute
 // edity-publisher App, with the configuration mise run dev reads: it
 // changes hero.cta and, once that Release is cut, puts it back, which makes
 // two commits on main and two Releases. Each commit must be authored by the
-// App's bot, carry the Edity-Client trailer, change only the page's content
+// App's bot, carry the Edity-Publication trailer, change only the page's content
 // and package.json, pass the sandbox's CI, and be tagged by Release on
 // Publish. A stale before and a broken Limit must commit nothing.
 //
@@ -47,8 +50,7 @@ func TestPublishOnTheSandbox(t *testing.T) {
 	}
 	app := github.NewApp(cfg.Publisher.ID, cfg.Publisher.PrivateKey, github.API, &http.Client{Timeout: 30 * time.Second})
 	repo := app.Repo(sandbox.Repository.Owner, sandbox.Repository.Name)
-	p := publish.New(func(site.Repository) publish.Repository { return repo }, app.BotLogin)
-	client := publish.Client{Name: "Edity end-to-end check"}
+	p := publish.New(func(site.Repository) publish.Repository { return repo }, app.BotLogin, unrecorded{}, slog.New(slog.DiscardHandler))
 	bot, err := app.BotLogin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -79,7 +81,7 @@ func TestPublishOnTheSandbox(t *testing.T) {
 
 	t.Run("a stale before commits nothing", func(t *testing.T) {
 		d := publish.Draft{Page: "home", Changes: []publish.Change{changeOf(t, "hero.cta", was+" (stale)", other)}}
-		_, err := p.Publish(ctx, sandbox, d, client, anyone)
+		_, err := p.Publish(ctx, sandbox, d, anyone)
 		var conflicts *publish.ConflictsError
 		if !errors.As(err, &conflicts) || !slices.Equal(conflicts.Paths, []string{"hero.cta"}) {
 			t.Errorf("Publish: %v, want hero.cta as a Conflict (409)", err)
@@ -88,7 +90,7 @@ func TestPublishOnTheSandbox(t *testing.T) {
 	})
 	t.Run("a broken Limit commits nothing", func(t *testing.T) {
 		d := publish.Draft{Page: "home", Changes: []publish.Change{changeOf(t, "hero.cta", was, strings.Repeat("Reserva ", 4))}}
-		_, err := p.Publish(ctx, sandbox, d, client, anyone)
+		_, err := p.Publish(ctx, sandbox, d, anyone)
 		var violations *publish.ViolationsError
 		if !errors.As(err, &violations) || !slices.Equal(violations.Violations, []fields.Violation{{Path: "hero.cta", Limit: fields.MaxChars}}) {
 			t.Errorf("Publish: %v, want hero.cta's maxChars (422)", err)
@@ -99,11 +101,11 @@ func TestPublishOnTheSandbox(t *testing.T) {
 		return
 	}
 
-	first := publishAndRelease(t, repo, p, sandbox, client, bot, start, changeOf(t, "hero.cta", was, other))
+	first := publishAndRelease(t, repo, p, sandbox, bot, start, changeOf(t, "hero.cta", was, other))
 	if first == "" {
 		return
 	}
-	last := publishAndRelease(t, repo, p, sandbox, client, bot, first, changeOf(t, "hero.cta", other, was))
+	last := publishAndRelease(t, repo, p, sandbox, bot, first, changeOf(t, "hero.cta", other, was))
 	if last == "" {
 		return
 	}
@@ -113,14 +115,24 @@ func TestPublishOnTheSandbox(t *testing.T) {
 }
 
 // anyone may publish: these checks are about GitHub.
-func anyone(context.Context, []fields.Kind) error { return nil }
+func anyone(context.Context, []fields.Kind) (publish.Author, error) { return publish.Author{}, nil }
+
+// unrecorded keeps no record, so the publisher of these commits is unknown.
+type unrecorded struct{}
+
+func (unrecorded) StartAttempt(context.Context, access.NewAttempt) error  { return nil }
+func (unrecorded) AttemptLanded(context.Context, uuid.UUID, string) error { return nil }
+func (unrecorded) AttemptFailed(context.Context, uuid.UUID) error         { return nil }
+func (unrecorded) OpenAttempts(context.Context, time.Duration) ([]access.OpenAttempt, error) {
+	return nil, nil
+}
 
 // publishAndRelease publishes c on top of head, checks the commit, and
 // waits for its Release. It returns the commit's sha, or "" if it failed.
-func publishAndRelease(t *testing.T, repo *github.Repo, p *publish.Publisher, s site.Site, client publish.Client, bot, head string, c publish.Change) string {
+func publishAndRelease(t *testing.T, repo *github.Repo, p *publish.Publisher, s site.Site, bot, head string, c publish.Change) string {
 	t.Helper()
 	ctx := t.Context()
-	published, err := p.Publish(ctx, s, publish.Draft{Page: "home", Changes: []publish.Change{c}}, client, anyone)
+	published, err := p.Publish(ctx, s, publish.Draft{Page: "home", Changes: []publish.Change{c}}, anyone)
 	if err != nil {
 		t.Errorf("Publish of %s: %v", c.Path, err)
 		return ""
@@ -161,9 +173,15 @@ func publishAndRelease(t *testing.T, repo *github.Repo, p *publish.Publisher, s 
 	if len(commit.Parents) != 1 || commit.Parents[0].SHA != head {
 		t.Errorf("the commit's parents are %+v, want %s", commit.Parents, head)
 	}
-	lines := strings.Split(strings.TrimSpace(commit.Commit.Message), "\n")
-	if trailer := lines[len(lines)-1]; trailer != "Edity-Client: "+client.Name || !strings.Contains(commit.Commit.Message, "\n- "+c.Path+"\n") {
+	if m, ok := publish.ParseMessage(commit.Commit.Message); !ok || m.Attempt == nil || !slices.Equal(m.Changed, []string{c.Path}) {
 		t.Errorf("the commit message lacks the Field or the trailer:\n%s", commit.Commit.Message)
+	}
+	since, err := repo.Since(ctx, head, published.SHA)
+	if err != nil || len(since) != 1 || since[0].SHA != published.SHA || since[0].MadeFor != bot || !slices.Equal(since[0].Parents, []string{head}) || since[0].Message != commit.Commit.Message {
+		t.Errorf("since %s there is %+v, %v, want the commit, made for %s", head, since, err, bot)
+	}
+	if _, err := repo.LastRewrite(ctx, "main"); err != nil {
+		t.Errorf("whether main was rewritten: %v", err)
 	}
 	var files []string
 	for _, f := range commit.Files {

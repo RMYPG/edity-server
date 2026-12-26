@@ -115,6 +115,27 @@ The content file is written as Prettier formats JSON, keeping its keys' order an
 
 Each Site may publish ten times at once, and thirty times an hour after that.
 
+### Who published
+
+Edity's database says who made each Publish, and for which Organization. Git says neither: the commit message ends with `Edity-Publication: <identifier>`, a random identifier of the attempt. Older commits have the Client's name there, in `Edity-Client`, and are still read.
+
+- Before it asks GitHub for a commit, the server records the attempt and its event: the Person, the Organization they publish for, the Site, the version and the commit it goes on. If the database doesn't take it, GitHub isn't asked and the answer is 503. Each try is a new attempt with a new identifier. A Publish with nothing to commit records none, because the commit it answers with may be someone else's.
+- When GitHub answers, the attempt is linked to its commit, or ended. If the database can't take that, the Publish is made all the same.
+- When GitHub's answer is lost, the attempt stays open, and the server looks for its commit: at once, before it tries again, and every 5 minutes from when it starts. While that search fails, the Publish doesn't try again, and it answers that GitHub did not tell rather than that nothing was published. It reads every commit made on `main` since the one the attempt was to go on. A commit counts only if it carries the identifier, goes on that one, and was made and signed by GitHub itself for the App. One with the same content doesn't count, and neither does an identifier written by hand or a commit someone amended.
+- An attempt never ends because of its age. It ends without a commit once `main` has moved on from the commit it was to go on, nothing on `main` carries its identifier, and nobody force pushed, deleted or created `main` since 5 minutes before it started: GitHub can't make that commit any more, and would show it if it had. The 5 minutes allow for two clocks that differ. Two looks have to find this.
+
+Each time it looks, the server logs `publish attempt open`, a warning, for each attempt still open, with its `site`, `publication`, `started`, `open_minutes` and the `reason`. It leaves out those that started less than two minutes ago. If it can't read them, it logs the error `open publish attempts not read`. An attempt stays open while `main` doesn't move, which the next Publish or push ends, and for good when someone rewrote `main` after it started, or up to 5 minutes before, because the rewrite could have taken its commit away. The server then never guesses.
+
+`edity-server who`, as `edity_command`, answers from those records:
+
+| To ask who made | Command |
+| --- | --- |
+| A commit, by its full sha | `who -commit 4bc931076ac8583bd8905a4c508c987877afc09d` |
+| A commit that isn't linked, and why it isn't | `who -commit … -publication …`, with the identifier of its trailer |
+| An attempt, whether or not it made a commit | `who -publication …` |
+
+It prints the IDs of the Person and the Organization, which `show` explains, and no name. Without a record, as after a restore, it says `unknown publisher` and why. Anyone can write an identifier in a commit of their own, so ask with `-commit`: the identifier alone tells whose attempt it was, not who made the commit you saw it in. `who` exits with 0 for an unknown publisher as well, and with 1 when there is no answer.
+
 ## Who may do what
 
 Edity keeps its own record of who may do what on which Site, in a PostgreSQL 18 database that belongs to this server. Its [spec](https://github.com/RMYPG/edity/blob/main/.scratch/edity-access/spec.md) says what an Organization, a Member, a Grant and a Permission cap are. Nothing else decides: no role in Zitadel counts, and without an answer from the database the answer is no.
@@ -140,11 +161,12 @@ A client accepts reasons it doesn't know, since a newer server may add some.
 
 `GET /_edity/api/session` answers 200 only to someone who may edit, with their `permissions` now and, when they may not publish, the `reason`. So the Editor tells whoever may edit but not publish before they start. `publish` is among them only if they could publish what they edit: someone who holds `edit` for one Organization and `publish` for another can't. Whoever may view the Site but not edit it gets a 403 like any other refusal, `permission_denied`: the Editor has nothing to offer them, and an earlier Editor, which doesn't read `permissions`, then doesn't open for them either. This route's 403 has the Client's `locale` besides the reason, since the Editor has no session to take its language from.
 
-The commands are subcommands of the same binary, each in a file of its own in `cmd/edity-server`. They read `EDITY_DATABASE_URL`, a `postgres://` URL with the role to connect as. It needs `sslmode=verify-full`, unless the database is on the same machine. All but `migrate` read `EDITY_ZITADEL_ISSUER` too: an account is an issuer and a subject. Each prints its answer as JSON, and `-h` lists its flags.
+The commands are subcommands of the same binary, each in a file of its own in `cmd/edity-server`. They read `EDITY_DATABASE_URL`, a `postgres://` URL with the role to connect as. It needs `sslmode=verify-full`, unless the database is on the same machine. All but `migrate` and `who` read `EDITY_ZITADEL_ISSUER` too: an account is an issuer and a subject. Each prints its answer as JSON, and `-h` lists its flags.
 
 - `edity-server migrate`, as `edity_owner`, brings the tables up to date with `internal/database/migrations`. It can run twice at once, and with nothing to do. Whoever creates the database creates three roles first, `edity_owner`, which owns it, `edity_runtime` and `edity_command`, and the migrations give the last two their rights: the server and the commands can add to the history and to the names of Sites, and never change them.
 - `edity-server setup`, as `edity_command`, creates an Organization with its first Administrator, its Site and their Grant, or nothing at all. It starts with the Developer's own Person, who the history says did it, and asks for a reason.
 - `edity-server check`, as `edity_command`, tells whether a Person may `view`, `edit` or `publish` on a Site. It exits with 0 for a no as well, and with 1 when there is no answer.
+- `edity-server who`, as `edity_command`, tells who made a Publish's commit (see [Who published](#who-published)).
 
 ### Managing access
 
@@ -213,7 +235,7 @@ The App's rate limit is the installation's, 5,000 calls an hour shared by every 
 
 The App opens GitHub issues on the Site repository to report to the Developer what they need to know, and stores nothing else.
 
-- **A Publish that failed** (V6). The Editor tells the Client that their changes are saved, are not live yet, and that the Developer has been notified (P5), so the server answers `failed` only once an issue says what failed, for which Publish (its commit, version, page, the Fields and Lists it changed and the Client), with a link to the run, or, for a Release that did not go live, the rollout status service's `reason`, quoted as a code block with a line per signal. Until it is written, the progress answers 503, or 500 when GitHub refuses it, such as when the repository's Issues are turned off.
+- **A Publish that failed** (V6). The Editor tells the Client that their changes are saved, are not live yet, and that the Developer has been notified (P5), so the server answers `failed` only once an issue says what failed, for which Publish (its commit, version, page and the Fields and Lists it changed, but not who published it), with a link to the run, or, for a Release that did not go live, the rollout status service's `reason`, quoted as a code block with a line per signal. Until it is written, the progress answers 503, or 500 when GitHub refuses it, such as when the repository's Issues are turned off.
 - **Commits that are not content** (V7). A Publish ships everything on `main` since the last Release. Once a Publish is answered, the server compares the highest `vX.Y.Z` tag with its commit, and reports each commit the App did not make that changes files outside `src/content/`, or more of `package.json` than its version. It never delays or fails the Publish: a failure to report them is logged, and the next Publish before the next Release reports them.
 
 Each kind has one open issue at a time, which the App opened and which a hidden marker in its body names. Every failure, and every Publish that ships more such commits, is a comment on it. The body lists, in another hidden marker, what the issue told: a failed run by its ID and attempt, so a run run again that fails again is told again, a missed deadline by the commit, or a Release that did not go live by the commit and how it failed: its rollout, the platform not picking it up, or the 60 minutes. A Publish whose rollout fails is told once, however many newer targets the failure carries over to. Failed Releases and failed rollouts share the issue, `Edity: a Publish is not live`, and its marker. A failure polled again, or by a server that restarted, is not told twice. One call finds the issues, the App's 30 updated last, closed ones too, and it costs nothing while they stay the same. Once the Developer closes the issue, what it told is not told again, and the next news opens a new issue.

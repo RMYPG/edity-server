@@ -22,15 +22,23 @@ var ErrUnknownOutcome = errors.New("the database didn't confirm the change, so l
 // change runs fn in a transaction, after every other change. All of it
 // happens, or nothing does: nothing on any error but ErrUnknownOutcome.
 func (a *Access) change(ctx context.Context, fn func(pgx.Tx) error) error {
+	return a.transact(ctx, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", int64(changeLock)); err != nil {
+			return err
+		}
+		return fn(tx)
+	})
+}
+
+// transact is change for what changes nobody's access, and so waits for
+// nothing.
+func (a *Access) transact(ctx context.Context, fn func(pgx.Tx) error) error {
 	tx, err := a.db.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	// After a commit it does nothing.
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", int64(changeLock)); err != nil {
-		return err
-	}
 	if err := fn(tx); err != nil {
 		return err
 	}
