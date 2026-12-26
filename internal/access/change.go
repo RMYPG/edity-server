@@ -8,21 +8,40 @@ import (
 	"uuid"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // changeLock is the advisory lock that lets one change of access run at a
 // time, so that what a change checked still holds when it is made.
 const changeLock = 0x6564697479_02
 
+// ErrUnknownOutcome is a change whose confirmation was lost on the way: it
+// happened in full or not at all, and only looking tells which.
+var ErrUnknownOutcome = errors.New("the database didn't confirm the change, so look whether it was made before trying again")
+
 // change runs fn in a transaction, after every other change. All of it
-// happens, or nothing does.
+// happens, or nothing does: nothing on any error but ErrUnknownOutcome.
 func (a *Access) change(ctx context.Context, fn func(pgx.Tx) error) error {
-	return pgx.BeginFunc(ctx, a.db, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", int64(changeLock)); err != nil {
-			return err
-		}
-		return fn(tx)
-	})
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	// After a commit it does nothing.
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", int64(changeLock)); err != nil {
+		return err
+	}
+	if err := fn(tx); err != nil {
+		return err
+	}
+	err = tx.Commit(ctx)
+	// An ERROR is the database refusing, as a deferred constraint does. Any
+	// other failure can come after it committed.
+	var refused *pgconn.PgError
+	if err == nil || errors.Is(err, pgx.ErrTxCommitRollback) || errors.As(err, &refused) && refused.SeverityUnlocalized == "ERROR" {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrUnknownOutcome, err)
 }
 
 // The actions of events, one for each kind of change.
