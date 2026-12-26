@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"uuid"
 
 	"github.com/RMYPG/edity-server/internal/access"
 	"github.com/RMYPG/edity-server/internal/login"
@@ -33,6 +34,8 @@ func (NoSessions) Session(*http.Request, site.Site) (login.Session, error) {
 type Access interface {
 	// Check's error means that it could not tell, which is no permission.
 	Check(ctx context.Context, actor access.Actor, action access.Action, target access.Target) (access.Decision, error)
+	// CheckAll is Check for all an Actor may do on a Site.
+	CheckAll(ctx context.Context, actor access.Actor, site uuid.UUID) (access.Decisions, error)
 }
 
 // A gate lets in the requests of a Person who may do what they ask, and answers
@@ -106,26 +109,16 @@ func (e *deniedError) Unwrap() error { return e.err }
 func (g gate) refuse(w http.ResponseWriter, r *http.Request, s site.Site, why error) {
 	var denied *deniedError
 	if errors.As(why, &denied) && denied.err == nil {
-		g.logger.LogAttrs(r.Context(), slog.LevelInfo, "access refused", slog.String("site", s.ID), slog.String("reason", string(denied.reason)))
-		writeRefusal(w, refusals[denied.reason], denied.reason)
+		g.logRefused(r, s, denied.reason)
+		writeJSON(w, http.StatusForbidden, struct {
+			Reason access.Reason `json:"reason"`
+		}{denied.reason})
 		return
 	}
 	g.logger.LogAttrs(r.Context(), slog.LevelError, "access check failed", slog.String("site", s.ID), slog.String("error", why.Error()))
 	http.Error(w, "Whether you may do this can't be told for now: try again later.", http.StatusServiceUnavailable)
 }
 
-// refusals say each Reason in words, for whoever reads the answer itself, as a
-// Client refused at the login does.
-var refusals = map[access.Reason]string{
-	access.Paused:           "Editing and publishing are paused on this Site.",
-	access.PermissionDenied: "You have access to this Site, but not for this.",
-	access.Expired:          "Your access to this Site has ended.",
-	access.NoAccess:         "You have no access to this Site.",
-	login.WrongAccount:      "This account is not one of Edity's: log in with another.",
-	login.EmailUnverified:   "Your email address is not confirmed yet. Confirm it, then log in again.",
-}
-
-// writeRefusal answers 403 with message and, in brackets, the Reason's code.
-func writeRefusal(w http.ResponseWriter, message string, reason access.Reason) {
-	http.Error(w, message+" ("+string(reason)+")", http.StatusForbidden)
+func (g gate) logRefused(r *http.Request, s site.Site, reason access.Reason) {
+	g.logger.LogAttrs(r.Context(), slog.LevelInfo, "access refused", slog.String("site", s.ID), slog.String("reason", string(reason)))
 }

@@ -2,6 +2,7 @@ package access_test
 
 import (
 	"cmp"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/RMYPG/edity-server/internal/access"
 	"github.com/RMYPG/edity-server/internal/database"
+	"github.com/RMYPG/edity-server/internal/fields"
 	"github.com/RMYPG/edity-server/internal/postgrestest"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -122,7 +124,7 @@ func (w *world) grantAll(organization, member uuid.UUID, ends *time.Time, permis
 }
 
 // want fails the test unless the Person gets reason for each Action on the
-// Site, or "" for a yes. It asks Sites too, which must agree.
+// Site, or "" for a yes. It asks Sites and CheckAll too, which must agree.
 func (w *world) want(person, site uuid.UUID, view, edit, publish access.Reason) {
 	w.t.Helper()
 	actor := access.Actor{ID: person}
@@ -142,6 +144,27 @@ func (w *world) want(person, site uuid.UUID, view, edit, publish access.Reason) 
 		if (i >= 0) != d.Allowed || i >= 0 && sites[i].OrganizationID != *d.OrganizationID {
 			w.t.Errorf("%s: Check says %+v and Sites %+v", action, d, sites)
 		}
+	}
+	all, err := w.CheckAll(w.t.Context(), actor, site)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	var one access.Decisions
+	for _, c := range []struct {
+		decision *access.Decision
+		action   access.Action
+		target   access.Target
+	}{
+		{&one.View, access.View, access.Site{ID: site}},
+		{&one.Edit, access.Edit, access.Site{ID: site}},
+		{&one.Publish, access.Publish, access.Changes{Site: site, Kinds: []fields.Kind{fields.Field}}},
+	} {
+		if *c.decision, err = w.Check(w.t.Context(), actor, c.action, c.target); err != nil {
+			w.t.Fatal(err)
+		}
+	}
+	if !reflect.DeepEqual(all, one) {
+		w.t.Errorf("CheckAll says %+v, and Check %+v", all, one)
 	}
 }
 
