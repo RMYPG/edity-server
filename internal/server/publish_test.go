@@ -60,7 +60,7 @@ func (cookieSessions) Session(r *http.Request, _ site.Site) (login.Session, erro
 type everyone struct{}
 
 func (everyone) Check(context.Context, access.Actor, access.Action, access.Target) (access.Decision, error) {
-	return access.Decision{Allowed: true}, nil
+	return access.Decision{Allowed: true, OrganizationID: new(uuid.New()), MemberID: new(uuid.New())}, nil
 }
 
 func (everyone) CheckAll(context.Context, access.Actor, uuid.UUID) (access.Decisions, error) {
@@ -78,20 +78,21 @@ type fakePublisher struct {
 	mu        sync.Mutex
 	drafts    []publish.Draft
 	sites     []string
-	clients   []publish.Client
+	authors   []publish.Author
 	published publish.Published
 	err       error
 	ctxOK     bool
 	deadline  time.Time
 }
 
-func (p *fakePublisher) Publish(ctx context.Context, s site.Site, d publish.Draft, c publish.Client, authorize publish.Authorize) (publish.Published, error) {
+func (p *fakePublisher) Publish(ctx context.Context, s site.Site, d publish.Draft, authorize publish.Authorize) (publish.Published, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.reading != nil {
 		p.reading()
 	}
-	if err := authorize(ctx, []fields.Kind{fields.Field, fields.List}); err != nil {
+	author, err := authorize(ctx, []fields.Kind{fields.Field, fields.List})
+	if err != nil {
 		return publish.Published{}, err
 	}
 	if p.committing != nil {
@@ -99,7 +100,7 @@ func (p *fakePublisher) Publish(ctx context.Context, s site.Site, d publish.Draf
 	}
 	p.drafts = append(p.drafts, d)
 	p.sites = append(p.sites, s.ID)
-	p.clients = append(p.clients, c)
+	p.authors = append(p.authors, author)
 	deadline, hasDeadline := ctx.Deadline()
 	p.deadline = deadline
 	p.ctxOK = ctx.Err() == nil && hasDeadline
@@ -160,8 +161,8 @@ func TestAPublishAnswersItsCommit(t *testing.T) {
 	if got, want := strings.TrimSpace(rec.Body.String()), `{"sha":"4f9d2c1a7b3e8f60d5a9c2b1e7f40386a5d1c9e2","version":"1.4.3","conflicts":[{"path":"hero.title"}]}`; got != want {
 		t.Errorf("body = %s, want %s", got, want)
 	}
-	if p.calls() != 1 || p.sites[0] != "edity-sandbox" || p.clients[0].Name != "Ana García" {
-		t.Fatalf("published %d times, for %v by %v", p.calls(), p.sites, p.clients)
+	if p.calls() != 1 || p.sites[0] != "edity-sandbox" {
+		t.Fatalf("published %d times, for %v", p.calls(), p.sites)
 	}
 	d := p.drafts[0]
 	var paths []string
@@ -218,9 +219,11 @@ func TestWhatAPublishThatCommittedNothingAnswers(t *testing.T) {
 		"no main":             {err: fmt.Errorf("GET /repos/RMYPG/edity-sandbox/git/ref/heads/main: %w", github.ErrNotFound), status: http.StatusInternalServerError},
 		"a refused App":       {err: &github.Error{Call: "createCommitOnBranch", Status: 200, Message: "Resource not accessible by integration"}, status: http.StatusInternalServerError},
 		"main kept moving":    {err: publish.ErrBusy, status: http.StatusServiceUnavailable, retryAfter: "10"},
+		"a lost answer":       {err: fmt.Errorf("%w, and then: no connection", publish.ErrUntold), status: http.StatusServiceUnavailable, retryAfter: "10"},
 		"a rate limit":        {err: &github.Error{Call: "GET /x", Status: 403, RetryAfter: 1500 * time.Millisecond}, status: http.StatusServiceUnavailable, retryAfter: "2"},
 		"GitHub down":         {err: &github.Error{Call: "GET /x", Status: 502}, status: http.StatusServiceUnavailable},
 		"no answer":           {err: github.ErrUncertain, status: http.StatusServiceUnavailable},
+		"no record":           {err: fmt.Errorf("%w: no connection", publish.ErrNotRecorded), status: http.StatusServiceUnavailable},
 		"no network":          {err: errors.New("dial tcp: i/o timeout"), status: http.StatusServiceUnavailable},
 	} {
 		t.Run(name, func(t *testing.T) {

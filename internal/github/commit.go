@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 )
 
@@ -87,6 +88,10 @@ func (r *Repo) CreateCommit(ctx context.Context, c NewCommit) (string, error) {
 	}
 }
 
+// refusals are the types of the errors with which GitHub says that it did
+// nothing, besides STALE_DATA.
+var refusals = []string{"FORBIDDEN", "INSUFFICIENT_SCOPES", "NOT_FOUND", "RATE_LIMITED", "UNPROCESSABLE"}
+
 // created reads createCommitOnBranch's answer.
 func created(data []byte) (string, error) {
 	var answer struct {
@@ -105,18 +110,27 @@ func created(data []byte) (string, error) {
 	if err := json.Unmarshal(data, &answer); err != nil {
 		return "", fmt.Errorf("%w: its answer is not JSON: %w", ErrUncertain, err)
 	}
+	if c := answer.Data.CreateCommitOnBranch; c != nil && c.Commit.OID != "" {
+		return c.Commit.OID, nil
+	}
 	if len(answer.Errors) > 0 {
 		var messages []string
+		// A payload means that the mutation ran, whatever it lacks.
+		refused := answer.Data.CreateCommitOnBranch == nil
 		for _, e := range answer.Errors {
 			if e.Type == "STALE_DATA" {
 				return "", fmt.Errorf("%w: %s", ErrStale, e.Message)
 			}
 			messages = append(messages, e.Message)
+			refused = refused && slices.Contains(refusals, e.Type)
 		}
-		return "", &Error{Call: "createCommitOnBranch", Status: http.StatusOK, Message: strings.Join(messages, "; ")}
+		err := &Error{Call: "createCommitOnBranch", Status: http.StatusOK, Message: strings.Join(messages, "; ")}
+		if !refused {
+			// GitHub broke on the way, as when it runs out of time, or it says
+			// something this server doesn't know.
+			return "", fmt.Errorf("%w: %w", ErrUncertain, err)
+		}
+		return "", err
 	}
-	if answer.Data.CreateCommitOnBranch == nil || answer.Data.CreateCommitOnBranch.Commit.OID == "" {
-		return "", fmt.Errorf("%w: it answered no commit", ErrUncertain)
-	}
-	return answer.Data.CreateCommitOnBranch.Commit.OID, nil
+	return "", fmt.Errorf("%w: it answered no commit", ErrUncertain)
 }

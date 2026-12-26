@@ -522,11 +522,11 @@ func TestAFailureSaysWhatFailedForWhichPublish(t *testing.T) {
 			`HelmRelease edity-sandbox/edity-sandbox: Released=False (UpgradeFailed): Helm upgrade failed for release edity-sandbox/edity-sandbox with chart sws@0.1.0+d4be20fd838f: failed early due to stalled resources: [Deployment/edity-sandbox/edity-sandbox-sws status: 'Failed']` + "\n" +
 			`Kustomization flux-system/edity-sandbox: Ready=False (HealthCheckFailed): health check failed after 5m0.025786058s: timeout waiting for: [HelmRelease/edity-sandbox/edity-sandbox status: 'InProgress']` + "\n" +
 			"```\n\n" +
-			"Edity end-to-end check published `home` in f50d2c45e28706d25da874225f0f64770cd1ac12, which changed:\n\n" +
+			"The Publish of `home` is f50d2c45e28706d25da874225f0f64770cd1ac12, which changed:\n\n" +
 			"- `hero.cta`"},
 		{notLive, "### v1.0.1 was released but is not live\n\n" +
 			"Not live 60 minutes after its Release.\n\n" +
-			"Edity end-to-end check published `home` in 4bc931076ac8583bd8905a4c508c987877afc09d, which changed:\n\n" +
+			"The Publish of `home` is 4bc931076ac8583bd8905a4c508c987877afc09d, which changed:\n\n" +
 			"- `hero.cta`"},
 		// A reason that holds a fence of its own, and Markdown, stays in
 		// the code block.
@@ -539,24 +539,35 @@ func TestAFailureSaysWhatFailedForWhichPublish(t *testing.T) {
 			"The Publish is 4bc931076ac8583bd8905a4c508c987877afc09d."},
 		{ciFailed, "### v1.0.1 was not released\n\n" +
 			"CI ended failure. [See the run](https://github.com/RMYPG/edity-sandbox/actions/runs/40934506192).\n\n" +
-			"Edity end-to-end check published `home` in 4bc931076ac8583bd8905a4c508c987877afc09d, which changed:\n\n" +
+			"The Publish of `home` is 4bc931076ac8583bd8905a4c508c987877afc09d, which changed:\n\n" +
 			"- `hero.cta`"},
 		{noCI, "### v1.0.2 was not released\n\n" +
 			"No CI run 10 minutes after the commit.\n\n" +
-			"Edity end-to-end check published `home` in f50d2c45e28706d25da874225f0f64770cd1ac12, which changed:\n\n" +
+			"The Publish of `home` is f50d2c45e28706d25da874225f0f64770cd1ac12, which changed:\n\n" +
 			"- `hero.cta`"},
 		{progress.Failure{
 			SHA: first, Version: release.Version{1, 0, 1}, Reason: "CI ended failure", ID: "run:1/1",
 			Message: "content: publish home\n\nChanged:\n- hero.title\n- plans.1.price\n\nEdity-Client: @MarioRP-01 *Ana* <b>",
 		}, "### v1.0.1 was not released\n\n" +
 			"CI ended failure.\n\n" +
-			"\\@MarioRP-01 \\*Ana\\* \\<b\\> published `home` in 4bc931076ac8583bd8905a4c508c987877afc09d, which changed:\n\n" +
+			"The Publish of `home` is 4bc931076ac8583bd8905a4c508c987877afc09d, which changed:\n\n" +
 			"- `hero.title`\n- `plans.1.price`"},
+		{progress.Failure{
+			SHA: first, Version: release.Version{1, 0, 1}, Reason: "CI ended failure", ID: "run:1/1",
+			Message: "content: publish home\n\nChanged:\n- hero.title\n\nEdity-Publication: 5f0c7a34-91b0-4d3e-8a55-0f3b7f3f1c22",
+		}, "### v1.0.1 was not released\n\n" +
+			"CI ended failure.\n\n" +
+			"The Publish of `home` is 4bc931076ac8583bd8905a4c508c987877afc09d, which changed:\n\n" +
+			"- `hero.title`"},
 		{progress.Failure{SHA: first, Version: release.Version{1, 0, 1}, Reason: "CI ended failure", ID: "run:1/1", Message: "Not a Publish's"},
 			"### v1.0.1 was not released\n\nCI ended failure.\n\nThe Publish is 4bc931076ac8583bd8905a4c508c987877afc09d."},
 	} {
-		if got := failureText(c.failure); got != c.want {
+		got := failureText(c.failure)
+		if got != c.want {
 			t.Errorf("failureText(%s):\n%s\nwant:\n%s", c.failure.ID, got, c.want)
+		}
+		if strings.Contains(got, "Ana") || strings.Contains(got, "end-to-end") {
+			t.Errorf("failureText(%s) shows a name:\n%s", c.failure.ID, got)
 		}
 	}
 }
