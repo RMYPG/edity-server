@@ -77,8 +77,8 @@ func (r *recorded) server(repo Repository) *Publisher {
 // happened so far.
 func (r *recorded) settle() {
 	r.t.Helper()
-	r.later("2 minutes")
-	r.server(r.repo).settle(r.t.Context(), []site.Site{sandbox})
+	r.later("3 minutes")
+	r.server(r.repo).settle(r.t.Context(), []site.Site{sandbox}, 0)
 }
 
 func (r *recorded) later(interval string) {
@@ -303,7 +303,7 @@ func TestNoAttemptFailsBecauseOfItsAge(t *testing.T) {
 	r.repo.answers = []answer{{err: github.ErrUncertain}}
 	_, _ = r.lost(r.repo).Publish(t.Context(), sandbox, price(t), as(r.ana))
 
-	r.server(r.repo).settle(t.Context(), []site.Site{sandbox})
+	r.server(r.repo).settle(t.Context(), []site.Site{sandbox}, 0)
 	if got := r.open(); len(got) != 0 {
 		t.Errorf("one just started is reported open: %q", got)
 	}
@@ -373,12 +373,16 @@ func TestAnIdentifierWrittenByHandLinksNothing(t *testing.T) {
 		r.repo.add(r.repo.head, "Mario Rojas Padrón", message("home", []string{"visit.price"}, id), nil),
 		// With the App's name as its author, which anyone can write.
 		r.repo.add(r.repo.head, bot, message("home", []string{"visit.price"}, id), nil),
-		// Verified, but another account's.
+		// GitHub's, but for another account, and the App's, but on another
+		// parent than the attempt's.
 		r.repo.add(r.repo.head, "someone", message("home", []string{"visit.price"}, id), nil),
+		r.repo.add(r.repo.head, bot, message("home", []string{"visit.price"}, id), nil),
 	}
-	c := r.repo.commits[forged[2]]
-	c.verified = true
-	r.repo.commits[forged[2]] = c
+	for _, sha := range forged[2:] {
+		c := r.repo.commits[sha]
+		c.verified = true
+		r.repo.commits[sha] = c
+	}
 
 	r.settle()
 
@@ -390,6 +394,55 @@ func TestAnIdentifierWrittenByHandLinksNothing(t *testing.T) {
 		if got, err := r.access.AttemptOf(t.Context(), sha); !errors.Is(err, access.ErrNoAttempt) {
 			t.Errorf("%s was made by %+v, %v, want nobody known", sha, got, err)
 		}
+	}
+}
+
+// A commit that landed is not published again, nor told as a Conflict, when the
+// search for it fails.
+func TestAPublishWaitsForTheSearchForItsCommit(t *testing.T) {
+	draft := Draft{Page: "home", Changes: []Change{
+		change(t, "visit.price", `35`, `40`),
+		change(t, "hero.cta", `"Pide tu cita"`, `"Ven a vernos"`),
+	}}
+	for name, c := range map[string]struct {
+		// refusals is how many searches GitHub refuses.
+		refusals int
+		want     error
+	}{"once": {1, nil}, "every time": {tries, ErrBusy}} {
+		repo, m := newRepo(t, sandboxFiles(t)), &memory{}
+		repo.answers = []answer{{landed: true, err: github.ErrUncertain}}
+		searches := 0
+		repo.searching = func(context.Context) error {
+			if searches++; searches <= c.refusals {
+				return &github.Error{Call: "GET /x", Status: 502}
+			}
+			return nil
+		}
+		p := recordedIn(repo, m)
+		landed := ""
+		p.wait = func(context.Context, int) error {
+			if landed == "" {
+				landed = repo.head
+				// Someone puts the value back meanwhile.
+				repo.push(map[string]string{"src/content/home.json": repo.commits[repo.commits[landed].parent].files["src/content/home.json"]})
+			}
+			return nil
+		}
+		published, err := p.Publish(t.Context(), sandbox, draft, anyone)
+		if !errors.Is(err, c.want) || repo.made != 1 || err == nil && published.SHA != landed {
+			t.Errorf("refused %s: Publish = %+v, %v, made %d, want %v and one commit", name, published, err, repo.made, c.want)
+		}
+	}
+}
+
+// Once GitHub may have made a commit, nobody is told that nothing was published.
+func TestALostAnswerIsNotToldAsNothingPublished(t *testing.T) {
+	repo, m := newRepo(t, sandboxFiles(t)), &memory{}
+	repo.answers = []answer{{err: github.ErrUncertain}}
+	p := recordedIn(repo, m)
+	p.wait = func(context.Context, int) error { m.refuse = errors.New("no connection"); return nil }
+	if _, err := p.Publish(t.Context(), sandbox, price(t), anyone); !errors.Is(err, ErrBusy) || errors.Is(err, ErrNotRecorded) {
+		t.Errorf("Publish: %v, want ErrBusy alone", err)
 	}
 }
 
@@ -505,18 +558,21 @@ func TestOneAttemptHoldsUpNoOther(t *testing.T) {
 	for name, c := range map[string]struct {
 		// first is what the first search of the sandbox's does.
 		first func(context.Context) error
-		// ended are the attempts that end in that round, by their place.
+		// ended are the attempts that end in the first round, by their place,
+		// and then those of the second.
 		ended []int
 	}{
-		"refused": {func(context.Context) error { return errors.New("no answer") }, []int{2, 1}},
-		// The Site's time is up, and the next one has its own.
-		"slow": {func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }, []int{2}},
+		"refused": {func(context.Context) error { return errors.New("no answer") }, []int{2, 1, 2, 1}},
+		// The Site's time is up, and the next Site has its own. In the next
+		// round the other attempt goes first.
+		"slow": {func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }, []int{2, 2, 1}},
 	} {
 		synctest.Test(t, func(t *testing.T) {
 			broken, fine := newRepo(t, sandboxFiles(t)), newRepo(t, sandboxFiles(t))
 			searches := 0
 			broken.searching = func(ctx context.Context) error {
-				if searches++; searches == 1 {
+				// The first attempt's, in either round.
+				if searches++; searches == 1 || ctx.Err() == nil && searches == 4 {
 					return c.first(ctx)
 				}
 				return ctx.Err()
@@ -536,13 +592,15 @@ func TestOneAttemptHoldsUpNoOther(t *testing.T) {
 			}, botLogin, m, slog.New(slog.DiscardHandler))
 			start := time.Now()
 
-			p.settle(t.Context(), []site.Site{sandbox, other})
+			for round := range 2 {
+				p.settle(t.Context(), []site.Site{sandbox, other}, round)
+			}
 
 			var want []uuid.UUID
 			for _, i := range c.ended {
 				want = append(want, m.open[i].ID)
 			}
-			if !slices.Equal(m.ended, want) || time.Since(start) > lookTimeout {
+			if !slices.Equal(m.ended, want) || time.Since(start) > 2*lookTimeout {
 				t.Errorf("%s: ended %v in %v, want %v", name, m.ended, time.Since(start), want)
 			}
 		})

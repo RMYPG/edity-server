@@ -212,6 +212,9 @@ func (e *BrokenError) Unwrap() error { return e.Reason }
 // ErrBusy is a Publish that main kept moving under.
 var ErrBusy = errors.New("main moved each time the Publish went to commit")
 
+// errUntold is an ErrBusy that may have made its commit all the same.
+var errUntold = fmt.Errorf("%w: GitHub did not tell whether it made a commit", ErrBusy)
+
 // ErrNotRecorded is a Publish that committed nothing because the database
 // didn't take the record of it.
 var ErrNotRecorded = errors.New("the Publish could not be recorded")
@@ -256,8 +259,14 @@ func (p *Publisher) Publish(ctx context.Context, s site.Site, d Draft, authorize
 		if err != nil {
 			return Published{}, err
 		}
-		if published, ok := p.lookFor(ctx, repo, head, open); ok {
+		published, told, found := p.lookFor(ctx, repo, head, open)
+		if found {
 			return published, nil
+		}
+		if !told {
+			// Its commit may be there, and going on could make it twice, or
+			// answer with a Conflict with itself.
+			continue
 		}
 		pl, err := p.prepare(ctx, repo, head, d)
 		if err != nil {
@@ -273,6 +282,9 @@ func (p *Publisher) Publish(ctx context.Context, s site.Site, d Draft, authorize
 			return *pl.done, nil
 		}
 		a, err := p.start(ctx, pl, author)
+		if err != nil && len(open) > 0 {
+			return Published{}, fmt.Errorf("%w, and then: %s", errUntold, err.Error())
+		}
 		if err != nil {
 			return Published{}, err
 		}
@@ -295,11 +307,11 @@ func (p *Publisher) Publish(ctx context.Context, s site.Site, d Draft, authorize
 		return Published{}, ErrBusy
 	}
 	if head, err := repo.Head(ctx, branch); err == nil {
-		if published, ok := p.lookFor(ctx, repo, head, open); ok {
+		if published, _, found := p.lookFor(ctx, repo, head, open); found {
 			return published, nil
 		}
 	}
-	return Published{}, fmt.Errorf("%w: GitHub did not tell whether it made a commit", ErrBusy)
+	return Published{}, errUntold
 }
 
 // A plan is the commit a Publish makes on one HEAD, or, when it has

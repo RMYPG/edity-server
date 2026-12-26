@@ -28,9 +28,10 @@ type Attempts interface {
 const (
 	// SettlePeriod is how often Settles looks for the open attempts' commits.
 	SettlePeriod = 5 * time.Minute
-	// underWay is how long an attempt is left to the request that makes it,
-	// which has less time than this.
-	underWay = time.Minute
+	// underWay is how long an attempt is left to the request that makes it. It
+	// is well over what that has, together with the 10 seconds after which
+	// GitHub ends a request, so no commit comes later than this.
+	underWay = 2 * time.Minute
 	// lookTimeout bounds the search for the commits of one Site's attempts.
 	lookTimeout = time.Minute
 	// clockSlack is more than GitHub's clock and the database's may differ by.
@@ -80,16 +81,20 @@ func (p *Publisher) failed(ctx context.Context, id uuid.UUID) {
 }
 
 // lookFor looks for the commit of one of a Publish's own open attempts from head
-// back, and returns the Publish if there is one. The others stay open: only
-// Settles ends an attempt because its commit is not there.
-func (p *Publisher) lookFor(ctx context.Context, repo Repository, head string, open []attempt) (Published, bool) {
+// back, and returns the Publish if it found one. told is whether head certainly
+// has none of the others. They stay open: only Settles ends an attempt because
+// its commit is not there.
+func (p *Publisher) lookFor(ctx context.Context, repo Repository, head string, open []attempt) (published Published, told, found bool) {
+	told = true
 	for _, a := range open {
-		if sha, err := p.find(ctx, repo, head, a.id, a.plan.commit.Parent); err == nil {
+		sha, err := p.find(ctx, repo, head, a.id, a.plan.commit.Parent)
+		if err == nil {
 			p.landed(ctx, a.id, sha)
-			return a.plan.published(sha), true
+			return a.plan.published(sha), true, true
 		}
+		told = told && (errors.Is(err, errUnmoved) || errors.Is(err, errAbsent))
 	}
-	return Published{}, false
+	return Published{}, told, false
 }
 
 // undecided is why nobody can tell yet whether an attempt made its commit.
@@ -100,7 +105,7 @@ func (u undecided) Error() string { return string(u) }
 const (
 	errUnmoved    undecided = "main has not moved since, so its commit could still come"
 	errRewritten  undecided = "main was rewritten since, which could have taken its commit away"
-	errUnverified undecided = "a commit carries its identifier, but GitHub does not verify that the App made it"
+	errUnverified undecided = "a commit carries its identifier, but it is not as GitHub makes the App's"
 	// errAbsent is an attempt with no commit on main, which has moved on.
 	errAbsent undecided = "no commit on main carries its identifier"
 )
@@ -133,13 +138,13 @@ func (p *Publisher) find(ctx context.Context, repo Repository, head string, id u
 		}
 		mentioned = true
 		m, ok := ParseMessage(c.Message)
-		if ok && m.Attempt != nil && *m.Attempt == id && c.Verified == bot {
+		if ok && m.Attempt != nil && *m.Attempt == id && c.MadeFor == bot && slices.Equal(c.Parents, []string{parent}) {
 			return c.SHA, nil
 		}
 	}
 	if mentioned {
-		// Someone wrote it by hand, or GitHub fails to verify the real one for
-		// now.
+		// Someone wrote it by hand or amended the real one, or GitHub fails to
+		// verify that for now.
 		return "", errUnverified
 	}
 	return "", errAbsent
@@ -152,8 +157,8 @@ func (p *Publisher) find(ctx context.Context, repo Repository, head string, id u
 func (p *Publisher) Settles(ctx context.Context, sites []site.Site, period time.Duration) {
 	tick := time.NewTicker(period)
 	defer tick.Stop()
-	for {
-		p.settle(ctx, sites)
+	for round := 0; ; round++ {
+		p.settle(ctx, sites, round)
 		select {
 		case <-ctx.Done():
 			return
@@ -162,7 +167,9 @@ func (p *Publisher) Settles(ctx context.Context, sites []site.Site, period time.
 	}
 }
 
-func (p *Publisher) settle(ctx context.Context, sites []site.Site) {
+// settle is one round of Settles, whose number tells which attempt of a Site
+// goes first: each has its turn, so that none can hold up the others for good.
+func (p *Publisher) settle(ctx context.Context, sites []site.Site, round int) {
 	open, err := p.attempts.OpenAttempts(ctx, underWay)
 	if ctx.Err() != nil {
 		return
@@ -179,7 +186,9 @@ func (p *Publisher) settle(ctx context.Context, sites []site.Site) {
 	for _, slug := range slices.Sorted(maps.Keys(bySite)) {
 		// A Site whose GitHub is slow holds up the others for this long at most.
 		looking, cancel := context.WithTimeout(ctx, lookTimeout)
-		for _, o := range bySite[slug] {
+		attempts := bySite[slug]
+		first := round % len(attempts)
+		for _, o := range slices.Concat(attempts[first:], attempts[:first]) {
 			err := p.settleOne(looking, sites, o)
 			if ctx.Err() != nil {
 				break

@@ -52,7 +52,7 @@ type fakeCommit struct {
 	// author is the App's bot for the commits CreateCommit makes, and the
 	// Developer for the others.
 	author string
-	// verified tells that GitHub signed it for its author.
+	// verified tells that GitHub made and signed it for its author.
 	verified bool
 	files    map[string]string
 }
@@ -154,9 +154,9 @@ func (r *fakeRepo) Since(ctx context.Context, base, head string) ([]github.GitCo
 		if !ok {
 			return nil, github.ErrNotAfter
 		}
-		listed := github.GitCommit{SHA: sha, Message: c.message, Author: c.author}
+		listed := github.GitCommit{SHA: sha, Message: c.message, Author: c.author, Parents: []string{c.parent}}
 		if c.verified {
-			listed.Verified = c.author
+			listed.MadeFor = c.author
 		}
 		commits = append(commits, listed)
 	}
