@@ -16,9 +16,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RMYPG/edity-server/internal/access"
 	"github.com/RMYPG/edity-server/internal/apitest"
 	"github.com/RMYPG/edity-server/internal/fields"
 	"github.com/RMYPG/edity-server/internal/github"
+	"github.com/RMYPG/edity-server/internal/login"
 	"github.com/RMYPG/edity-server/internal/publish"
 	"github.com/RMYPG/edity-server/internal/release"
 	"github.com/RMYPG/edity-server/internal/server"
@@ -31,40 +33,42 @@ const twoSites = `{
       "id": "edity-sandbox",
       "hostnames": ["sandbox.example.com", "www.sandbox.example.com", "localhost"],
       "githubRepository": "RMYPG/edity-sandbox",
-      "locale": "en",
-      "zitadelRole": "site:edity-sandbox",
-      "zitadelOrganizationId": "410000000000000001"
+      "locale": "en"
     },
     {
       "id": "fisioindoor",
       "hostnames": ["fisioindoor.example.com"],
       "githubRepository": "RMYPG/fisioindoor",
-      "locale": "es",
-      "zitadelRole": "site:fisioindoor",
-      "zitadelOrganizationId": "410000000000000002"
+      "locale": "es"
     }
   ]
 }`
 
 // cookieSessions is a session for every request that carries the session
-// cookie, until login (ticket 25) makes real ones.
+// cookie.
 type cookieSessions struct{}
 
-func (cookieSessions) Client(r *http.Request, _ site.Site) (publish.Client, bool) {
+func (cookieSessions) Session(r *http.Request, _ site.Site) (login.Session, error) {
 	if _, err := r.Cookie("edity_session"); err != nil {
-		return publish.Client{}, false
+		return login.Session{}, login.ErrNoSession
 	}
-	return publish.Client{Name: "Ana García"}, true
+	return login.Session{Client: publish.Client{Name: "Ana García"}}, nil
 }
 
-func (cookieSessions) HoldsRole(context.Context, site.Site, publish.Client) (bool, error) {
-	return true, nil
+// everyone may do everything. What access answers is tested on a database.
+type everyone struct{}
+
+func (everyone) Check(context.Context, access.Actor, access.Action, access.Target) (access.Decision, error) {
+	return access.Decision{Allowed: true}, nil
 }
 
-func (cookieSessions) Logout(http.ResponseWriter, *http.Request) {}
-
-// fakePublisher records what it is asked to publish, and answers as told.
+// fakePublisher records what it is asked to publish, and answers as told. Like
+// a real one, it publishes only once it is authorized to.
 type fakePublisher struct {
+	// reading runs before it asks, as it reads the repository, and committing
+	// once it was authorized.
+	reading, committing func()
+
 	mu        sync.Mutex
 	drafts    []publish.Draft
 	sites     []string
@@ -75,9 +79,18 @@ type fakePublisher struct {
 	deadline  time.Time
 }
 
-func (p *fakePublisher) Publish(ctx context.Context, s site.Site, d publish.Draft, c publish.Client) (publish.Published, error) {
+func (p *fakePublisher) Publish(ctx context.Context, s site.Site, d publish.Draft, c publish.Client, authorize publish.Authorize) (publish.Published, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.reading != nil {
+		p.reading()
+	}
+	if err := authorize(ctx, []fields.Kind{fields.Field, fields.List}); err != nil {
+		return publish.Published{}, err
+	}
+	if p.committing != nil {
+		p.committing()
+	}
 	p.drafts = append(p.drafts, d)
 	p.sites = append(p.sites, s.ID)
 	p.clients = append(p.clients, c)
@@ -100,7 +113,7 @@ func publishServer(t *testing.T, sessions server.Sessions, p server.Publisher, l
 		t.Fatal(err)
 	}
 	return apitest.Handler(t, server.New(sites, slog.New(slog.NewJSONHandler(io.Discard, nil)), server.Services{
-		Sessions: sessions, Publisher: p, RateLimit: limit,
+		Sessions: sessions, Access: everyone{}, Publisher: p, RateLimit: limit,
 	}))
 }
 
@@ -400,7 +413,7 @@ func TestAPublishIsAnsweredBeforeTheDeveloperCommitsItShipsAreReported(t *testin
 	p := &fakePublisher{err: &publish.ConflictsError{Paths: []string{"hero.title"}}}
 	n := &fakeReporter{reported: make(chan publish.Published, 2), release: make(chan struct{}), err: errors.New("GitHub could not be reached")}
 	h := apitest.Handler(t, server.New(sites, slog.New(slog.NewJSONHandler(logs, nil)), server.Services{
-		Sessions: cookieSessions{}, Publisher: p, Reporter: n,
+		Sessions: cookieSessions{}, Access: everyone{}, Publisher: p, Reporter: n,
 	}))
 
 	// A Publish that commits nothing ships nothing.

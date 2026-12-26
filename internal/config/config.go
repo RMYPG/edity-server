@@ -6,19 +6,17 @@
 //     the edity-publisher GitHub App's ID and PEM private key
 //   - EDITY_ZITADEL_ISSUER and EDITY_ZITADEL_CLIENT_ID, the Zitadel instance
 //     Clients log in through and the server's OIDC client on it
-//   - EDITY_ZITADEL_PROJECT_ID, the Edity project on it
-//   - EDITY_ZITADEL_SERVICE_KEY_FILE, the path of the JSON key of the read-only
-//     service user that asks, at each Publish, whether the Client still holds
-//     the Site's role, or EDITY_ZITADEL_SERVICE_KEY, the key itself
+//   - EDITY_ZITADEL_ORGANIZATION_ID, the organization on it that holds the
+//     accounts of Edity's people, the only ones let in
+//   - EDITY_DATABASE_URL, the address of Edity's database, with the role to
+//     connect as
 //   - EDITY_SESSION_KEY, the key that seals Clients' sessions, 32 bytes in
 //     base64
 //   - EDITY_SITE_STATUS_URL, the address of the platform's rollout status
 //     service, which tells whether each Site runs a Release
 //
-// The subcommands read only what they need, EDITY_ZITADEL_ISSUER and:
-//
-//   - EDITY_DATABASE_URL, the address of Edity's database, with the role to
-//     connect as
+// The subcommands read only what they need: EDITY_DATABASE_URL and
+// EDITY_ZITADEL_ISSUER.
 package config
 
 import (
@@ -27,25 +25,18 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"os"
-	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
-	"github.com/RMYPG/edity-server/internal/login"
 	"github.com/RMYPG/edity-server/internal/site"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
-
-// maxServiceKeyFile bounds the read of a service user's key file, which is
-// under 4 kilobytes.
-const maxServiceKeyFile = 64 << 10
 
 // Config is what the server needs to start.
 type Config struct {
@@ -56,6 +47,9 @@ type Config struct {
 	Publisher GitHubApp
 	// Zitadel is where Clients log in.
 	Zitadel Zitadel
+	// Database is how to connect to Edity's database, which knows who may do
+	// what.
+	Database *pgxpool.Config
 	// SessionKey seals Clients' sessions. Restarting the server with the same
 	// key keeps them.
 	SessionKey []byte
@@ -65,18 +59,15 @@ type Config struct {
 	SiteStatus string
 }
 
-// Zitadel is the server's OIDC client on a Zitadel instance, and what it asks
-// that instance about Clients' roles with.
+// Zitadel is the server's OIDC client on a Zitadel instance, and whose accounts
+// it lets in.
 type Zitadel struct {
 	// Issuer is the instance's URL.
 	Issuer   string
 	ClientID string
-	// ProjectID is the Edity project, where each Site has its role.
-	ProjectID string
-	// ServiceUser returns the read-only service user with its key as it is
-	// now: a key in a file is read again each time. Its error never quotes the
-	// key.
-	ServiceUser func() (login.ServiceUser, error)
+	// OrganizationID is the organization that holds the accounts of Edity's
+	// people.
+	OrganizationID string
 }
 
 // GitHubApp holds the credentials of a GitHub App.
@@ -122,28 +113,17 @@ func Load(getenv func(string) string) (Config, error) {
 		cfg.Zitadel.ClientID = id
 		return nil
 	})
-	read("EDITY_ZITADEL_PROJECT_ID", func(id string) error {
-		cfg.Zitadel.ProjectID = id
+	read("EDITY_ZITADEL_ORGANIZATION_ID", func(id string) error {
+		if !digits.MatchString(id) {
+			return errors.New("not an organization's ID, which is all digits")
+		}
+		cfg.Zitadel.OrganizationID = id
 		return nil
 	})
-	if path := getenv("EDITY_ZITADEL_SERVICE_KEY_FILE"); path != "" {
-		// An error from opening the file quotes its path, and is logged. The
-		// key itself, put here by mistake, is no absolute path.
-		if !filepath.IsAbs(path) {
-			errs = append(errs, errors.New("EDITY_ZITADEL_SERVICE_KEY_FILE: not an absolute path"))
-		}
-		// Not read here: the file may come later than the server, and its key
-		// is replaced while the server runs.
-		cfg.Zitadel.ServiceUser = func() (login.ServiceUser, error) { return readServiceKey(path) }
-	} else if key := getenv("EDITY_ZITADEL_SERVICE_KEY"); key != "" {
-		user, err := parseServiceKey(key)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("EDITY_ZITADEL_SERVICE_KEY: %w", err))
-		}
-		cfg.Zitadel.ServiceUser = func() (login.ServiceUser, error) { return user, nil }
-	} else {
-		errs = append(errs, errors.New("EDITY_ZITADEL_SERVICE_KEY_FILE: not set, and neither is EDITY_ZITADEL_SERVICE_KEY"))
-	}
+	read("EDITY_DATABASE_URL", func(address string) (err error) {
+		cfg.Database, err = parseDatabase(address)
+		return err
+	})
 	read("EDITY_SESSION_KEY", func(key string) (err error) {
 		cfg.SessionKey, err = parseSessionKey(key)
 		return err
@@ -239,6 +219,9 @@ func parseAppID(text string) (int64, error) {
 	return id, nil
 }
 
+// digits is what a Zitadel ID is made of.
+var digits = regexp.MustCompile(`^[0-9]+$`)
+
 func checkIssuer(issuer string) error {
 	if !isIssuer(issuer) {
 		return errors.New("not an https URL")
@@ -280,50 +263,6 @@ func parseSessionKey(text string) ([]byte, error) {
 		return nil, errors.New("not 32 bytes in base64")
 	}
 	return key, nil
-}
-
-// readServiceKey reads the service user's key from the file at path. Its
-// errors name the file and never quote it.
-func readServiceKey(path string) (login.ServiceUser, error) {
-	f, err := os.Open(path) //nolint:gosec // The Developer chooses the path.
-	if err != nil {
-		return login.ServiceUser{}, err
-	}
-	defer func() { _ = f.Close() }()
-	data, err := io.ReadAll(io.LimitReader(f, maxServiceKeyFile+1))
-	if err != nil {
-		return login.ServiceUser{}, err
-	}
-	if len(data) > maxServiceKeyFile {
-		return login.ServiceUser{}, fmt.Errorf("%s: too large to be a Zitadel service user's JSON key", path)
-	}
-	if len(bytes.TrimSpace(data)) == 0 {
-		return login.ServiceUser{}, fmt.Errorf("%s: empty", path)
-	}
-	user, err := parseServiceKey(string(data))
-	if err != nil {
-		return login.ServiceUser{}, fmt.Errorf("%s: %w", path, err)
-	}
-	return user, nil
-}
-
-// parseServiceKey reads the JSON file Zitadel hands out for a service user's
-// key. An application's key has no user, and is not one. Its errors never
-// quote the file.
-func parseServiceKey(text string) (login.ServiceUser, error) {
-	var file struct {
-		UserID string `json:"userId"`
-		KeyID  string `json:"keyId"`
-		Key    string `json:"key"`
-	}
-	if err := json.Unmarshal([]byte(text), &file); err != nil || file.UserID == "" || file.KeyID == "" || file.Key == "" {
-		return login.ServiceUser{}, errors.New("not a Zitadel service user's JSON key")
-	}
-	key, err := parsePrivateKey(file.Key)
-	if err != nil {
-		return login.ServiceUser{}, err
-	}
-	return login.ServiceUser{ID: file.UserID, KeyID: file.KeyID, Key: key}, nil
 }
 
 // parsePrivateKey reads a PEM RSA key in the PKCS #1 form GitHub hands out,

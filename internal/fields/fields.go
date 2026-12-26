@@ -15,6 +15,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	"github.com/RMYPG/edity-server/internal/content"
 	"github.com/RMYPG/edity/contracts"
@@ -137,7 +138,46 @@ const (
 // services.2, plans.1.features.0). It reads the path through the schema's
 // "properties" and "items" only, so plans.7.price is a Field however many
 // Items the List holds in the content.
-func (d *Definitions) KindOf(path string) Kind {
+func (d *Definitions) KindOf(path string) Kind { return kindOf(d.at(path)) }
+
+// KindsOf lists every kind of Field that a Change to path can write, each
+// once: a List's own and those inside its Items. NotEditable is among them
+// when the Change could write something this server doesn't know: another type
+// of value, or keys the Field definitions leave open. A new kind of Field with
+// a keyword of its own never gets here, since Compile refuses the schema.
+func (d *Definitions) KindsOf(path string) []Kind {
+	s := d.at(path)
+	if kindOf(s) == NotEditable {
+		return []Kind{NotEditable}
+	}
+	kinds := kindsIn(s, nil)
+	slices.Sort(kinds)
+	return slices.Compact(kinds)
+}
+
+// kindsIn appends to kinds those of every value s lets in.
+func kindsIn(s *jsonschema.Schema, kinds []Kind) []Kind {
+	switch {
+	case s != nil && is(s, "object"):
+		if s.AdditionalProperties != false || len(s.PatternProperties) > 0 {
+			kinds = append(kinds, NotEditable)
+		}
+		for _, property := range s.Properties {
+			kinds = kindsIn(property, kinds)
+		}
+		return kinds
+	case kindOf(s) == List:
+		if len(s.PrefixItems) > 0 {
+			kinds = append(kinds, NotEditable)
+		}
+		return kindsIn(s.Items2020, append(kinds, List))
+	default:
+		return append(kinds, kindOf(s))
+	}
+}
+
+// at returns the part of the page's schema that path names, or nil.
+func (d *Definitions) at(path string) *jsonschema.Schema {
 	s := d.schema
 	for _, key := range content.Keys(path) {
 		_, isIndex := content.Index(key)
@@ -150,10 +190,16 @@ func (d *Definitions) KindOf(path string) Kind {
 			s = nil
 		}
 		if s == nil {
-			return NotEditable
+			return nil
 		}
 	}
+	return s
+}
+
+func kindOf(s *jsonschema.Schema) Kind {
 	switch {
+	case s == nil:
+		return NotEditable
 	case is(s, "string"), is(s, "number"), is(s, "integer"):
 		return Field
 	case is(s, "array"):

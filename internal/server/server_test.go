@@ -3,7 +3,6 @@ package server_test
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -12,11 +11,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/RMYPG/edity-server/internal/access"
 	"github.com/RMYPG/edity-server/internal/apitest"
 	"github.com/RMYPG/edity-server/internal/login"
-	"github.com/RMYPG/edity-server/internal/oidctest"
 	"github.com/RMYPG/edity-server/internal/server"
 	"github.com/RMYPG/edity-server/internal/site"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const sandbox = `{
@@ -25,9 +25,7 @@ const sandbox = `{
       "id": "edity-sandbox",
       "hostnames": ["sandbox.example.com"],
       "githubRepository": "RMYPG/edity-sandbox",
-      "locale": "en",
-      "zitadelRole": "site:edity-sandbox",
-      "zitadelOrganizationId": "410000000000000001"
+      "locale": "en"
     }
   ]
 }`
@@ -198,10 +196,14 @@ func newServer(t *testing.T, logs io.Writer) http.Handler {
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	// These tests never get as far as asking Zitadel anything.
+	// These tests never get as far as asking Zitadel or the database anything.
+	database, err := pgxpool.New(t.Context(), "postgres://edity_runtime@database.invalid/edity")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(database.Close)
 	zitadel, err := login.New(login.Options{
-		Issuer: "https://zitadel.invalid", ClientID: "337@edity", Key: sessionKey, ProjectID: oidctest.ProjectID,
-		ServiceUser: func() (login.ServiceUser, error) { return login.ServiceUser{}, errors.New("no key") },
+		Issuer: "https://zitadel.invalid", ClientID: "337@edity", Key: sessionKey, OrganizationID: peopleOrg, Access: access.New(database),
 	})
 	if err != nil {
 		t.Fatalf("login.New: %v", err)

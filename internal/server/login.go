@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 
+	"github.com/RMYPG/edity-server/internal/access"
 	"github.com/RMYPG/edity-server/internal/login"
 	"github.com/RMYPG/edity-server/internal/site"
 )
@@ -22,9 +23,9 @@ type Login interface {
 }
 
 type loginHandler struct {
-	login    Login
-	sessions Sessions
-	logger   *slog.Logger
+	login  Login
+	gate   gate
+	logger *slog.Logger
 }
 
 // start answers GET /_edity/login.
@@ -42,13 +43,18 @@ func (h *loginHandler) start(w http.ResponseWriter, r *http.Request) {
 func (h *loginHandler) finish(w http.ResponseWriter, r *http.Request) {
 	s, _ := site.FromContext(r.Context())
 	to, err := h.login.Finish(w, r, s)
+	var refused *login.RefusedError
 	switch {
-	case errors.Is(err, login.ErrNoRole), errors.Is(err, login.ErrOtherOrganization):
+	case errors.As(err, &refused):
 		h.refused(r, s, err)
-		http.Error(w, "The person who logged in is not one of the Site's Clients.", http.StatusForbidden)
-	case errors.Is(err, login.ErrNoName):
+		message := refusals[refused.Reason]
+		if refused.NoSites {
+			message = "You have no Sites yet."
+		}
+		writeRefusal(w, message, refused.Reason)
+	case errors.Is(err, login.ErrUnfitName):
 		h.refused(r, s, err)
-		http.Error(w, "The person who logged in has no name in Zitadel, which every Publish records: the Developer has to fix it.", http.StatusForbidden)
+		http.Error(w, "Your account has no name that can be shown to other people: the Developer has to fix it.", http.StatusForbidden)
 	case errors.Is(err, login.ErrNotALogin):
 		h.refused(r, s, err)
 		http.Error(w, "Not the end of a login this browser started: log in again.", http.StatusBadRequest)
@@ -70,16 +76,16 @@ func (h *loginHandler) logout(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// session answers GET /_edity/api/session.
+// session answers GET /_edity/api/session. The Editor asks before it starts, so
+// it is for those who may edit.
 func (h *loginHandler) session(w http.ResponseWriter, r *http.Request) {
 	s, _ := site.FromContext(r.Context())
 	if !getFromSite(r, s) {
 		http.Error(w, "The request does not come from the Site's own origin.", http.StatusForbidden)
 		return
 	}
-	client, ok := h.sessions.Client(r, s)
+	who, ok := h.gate.enter(w, r, s, access.Edit)
 	if !ok {
-		http.Error(w, "No session: log in.", http.StatusUnauthorized)
 		return
 	}
 	// It tells who this browser is logged in as, so no cache may keep it.
@@ -88,7 +94,7 @@ func (h *loginHandler) session(w http.ResponseWriter, r *http.Request) {
 		Name   string `json:"name"`
 		Locale string `json:"locale"`
 		Site   string `json:"site"`
-	}{client.Name, client.Locale, s.ID})
+	}{who.Client.Name, who.Client.Locale, s.ID})
 }
 
 // refused logs why a login got no session.
@@ -96,8 +102,9 @@ func (h *loginHandler) refused(r *http.Request, s site.Site, err error) {
 	h.logger.LogAttrs(r.Context(), slog.LevelInfo, "login refused", slog.String("site", s.ID), slog.String("reason", err.Error()))
 }
 
-// unavailable answers a login that Zitadel could not take further for now.
+// unavailable answers a login that Zitadel or the database could not take
+// further for now.
 func (h *loginHandler) unavailable(w http.ResponseWriter, r *http.Request, s site.Site, err error) {
 	h.logger.LogAttrs(r.Context(), slog.LevelError, "login failed", slog.String("site", s.ID), slog.String("error", err.Error()))
-	http.Error(w, "Zitadel could not be reached: log in again later.", http.StatusServiceUnavailable)
+	http.Error(w, "The login can't go on for now: log in again later.", http.StatusServiceUnavailable)
 }

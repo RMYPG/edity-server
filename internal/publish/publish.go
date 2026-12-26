@@ -75,23 +75,18 @@ func backOff(ctx context.Context, attempt int) error {
 	}
 }
 
-// A Client is the person who publishes, as their session has them.
+// A Client is the person who publishes, as Edity knows them.
 type Client struct {
-	// ID is the Client's user ID in Zitadel, which each Publish asks Zitadel
-	// about (A1).
-	ID string
-	// Name is the Client's name in Zitadel, which the commit's Edity-Client
-	// trailer carries.
+	// Name is what they are called, which the commit's Edity-Client trailer
+	// carries.
 	Name string
 	// Locale is the Client's locale, which the Editor's language follows (N6).
 	Locale string
 }
 
-// Named tells whether the Client has a name the Edity-Client trailer can
-// carry, without which no Publish goes through.
-func (c Client) Named() bool {
-	return trailerValue(c.Name) != ""
-}
+// Authorize tells whether the Client may publish Changes that write kinds of
+// Field, by returning nil. Publish gives up with any error it returns.
+type Authorize func(ctx context.Context, kinds []fields.Kind) error
 
 // A Draft is the Changes a Client publishes on one page.
 type Draft struct {
@@ -202,7 +197,12 @@ var ErrBusy = errors.New("main moved each time the Publish went to commit")
 // Conflict, and it has nothing to commit. When every Change of d is
 // already published, Publish commits nothing and returns the page's last
 // Publish, so that the Client can follow it.
-func (p *Publisher) Publish(ctx context.Context, s site.Site, d Draft, client Client) (Published, error) {
+//
+// It asks authorize once it knows what d's Changes write and that they are
+// valid, just before it commits or answers with a Publish. From then on the
+// Publish is under way: starting over asks again only if the Field definitions
+// moved too, and a Change now writes a kind that authorize was not asked about.
+func (p *Publisher) Publish(ctx context.Context, s site.Site, d Draft, client Client, authorize Authorize) (Published, error) {
 	if err := d.Check(); err != nil {
 		return Published{}, err
 	}
@@ -213,6 +213,7 @@ func (p *Publisher) Publish(ctx context.Context, s site.Site, d Draft, client Cl
 	repo := p.repository(s.Repository)
 	// unsure is a commit GitHub may have made without telling.
 	var unsure *plan
+	var authorized []fields.Kind
 	for attempt := 0; attempt < attempts; attempt++ {
 		if attempt > 0 {
 			if err := p.wait(ctx, attempt); err != nil {
@@ -231,6 +232,12 @@ func (p *Publisher) Publish(ctx context.Context, s site.Site, d Draft, client Cl
 		pl, err := p.prepare(ctx, repo, head, d, trailer)
 		if err != nil {
 			return Published{}, err
+		}
+		if slices.ContainsFunc(pl.kinds, func(k fields.Kind) bool { return !slices.Contains(authorized, k) }) {
+			if err := authorize(ctx, pl.kinds); err != nil {
+				return Published{}, err
+			}
+			authorized = append(authorized, pl.kinds...)
 		}
 		if pl.done != nil {
 			return *pl.done, nil
@@ -275,6 +282,8 @@ func landed(ctx context.Context, repo Repository, head string, pl *plan) (Publis
 // A plan is the commit a Publish makes on one HEAD, or, when it has
 // nothing to commit, the Publish it answers with instead.
 type plan struct {
+	// kinds are what the Changes write, merged or not, each once.
+	kinds     []fields.Kind
 	commit    github.NewCommit
 	version   release.Version
 	conflicts []string
@@ -324,6 +333,13 @@ func (p *Publisher) prepare(ctx context.Context, repo Repository, head string, d
 		return nil, &BrokenError{fmt.Errorf("package.json at %s: %w", head, err)}
 	}
 
+	var kinds []fields.Kind
+	for _, c := range d.Changes {
+		kinds = append(kinds, defs.KindsOf(c.Path)...)
+	}
+	slices.Sort(kinds)
+	kinds = slices.Compact(kinds)
+
 	var violations []fields.Violation
 	var conflicts, merged []string
 	// already counts the Changes already published, which the Field or List
@@ -352,7 +368,7 @@ func (p *Publisher) prepare(ctx context.Context, repo Repository, head string, d
 			return nil, err
 		}
 		if found {
-			return &plan{done: &last}, nil
+			return &plan{kinds: kinds, done: &last}, nil
 		}
 		// No Publish of the page to follow: each Change merges or is a
 		// Conflict by its value before alone.
@@ -383,6 +399,7 @@ func (p *Publisher) prepare(ctx context.Context, repo Repository, head string, d
 	}
 
 	return &plan{
+		kinds: kinds,
 		commit: github.NewCommit{
 			Branch:  branch,
 			Parent:  head,

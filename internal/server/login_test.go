@@ -1,9 +1,8 @@
 package server_test
 
 import (
-	"bytes"
-	"crypto/rsa"
 	"encoding/base64"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -15,61 +14,143 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RMYPG/edity-server/internal/access"
 	"github.com/RMYPG/edity-server/internal/apitest"
+	"github.com/RMYPG/edity-server/internal/database"
 	"github.com/RMYPG/edity-server/internal/login"
 	"github.com/RMYPG/edity-server/internal/oidctest"
+	"github.com/RMYPG/edity-server/internal/postgrestest"
+	"github.com/RMYPG/edity-server/internal/progress"
 	"github.com/RMYPG/edity-server/internal/publish"
 	"github.com/RMYPG/edity-server/internal/release"
 	"github.com/RMYPG/edity-server/internal/server"
 	"github.com/RMYPG/edity-server/internal/site"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const clientID = "337@edity"
 
 var sessionKey = []byte("0123456789abcdef0123456789abcdef")
 
-// The organizations of twoSites' Sites.
+// The Zitadel organization of Edity's people, and another.
 const (
-	sandboxOrg     = "410000000000000001"
-	fisioindoorOrg = "410000000000000002"
+	peopleOrg = "410000000000000001"
+	otherOrg  = "410000000000000002"
 )
 
-// ana is a Client of edity-sandbox.
+// ana may do everything on edity-sandbox.
 var ana = oidctest.Person{
-	Subject: "2200", Name: "Ana García", Locale: "es",
-	OrganizationID: sandboxOrg, Roles: []string{"site:edity-sandbox"}, RolesFrom: sandboxOrg,
+	Subject: "2200", Name: "Ana García", Locale: "es", Email: "ana@example.com", OrganizationID: peopleOrg,
 }
 
-// outsider belongs to fisioindoor's organization, and was given
-// edity-sandbox's role by its own.
+// luis has an account like ana's, and no access to anything.
+var luis = oidctest.Person{
+	Subject: "3300", Name: "Luis Pérez", Locale: "es", Email: "luis@example.com", OrganizationID: peopleOrg,
+}
+
+// outsider is of another organization.
 var outsider = oidctest.Person{
-	Subject: "3300", Name: "Luis Pérez", Locale: "es",
-	OrganizationID: fisioindoorOrg, Roles: []string{"site:edity-sandbox"}, RolesFrom: sandboxOrg,
+	Subject: "4400", Name: "Eva Ruiz", Locale: "es", Email: "eva@example.com", OrganizationID: otherOrg,
 }
 
 // loginTest is a server of the two Sites, whose Clients log in at a fake
-// Zitadel.
+// Zitadel and whose access is in a real database.
 type loginTest struct {
-	t          *testing.T
-	zitadel    *oidctest.Provider
-	publisher  *fakePublisher
-	now        time.Time
-	key        []byte
-	serviceKey *rsa.PrivateKey
-	// serviceUser takes the place of serviceKey when it is set.
-	serviceUser func() (login.ServiceUser, error)
-	logs        *bytes.Buffer
-	handler     http.Handler
+	t         *testing.T
+	zitadel   *oidctest.Provider
+	publisher server.Publisher
+	// published is the publisher, until a test sets another.
+	published *fakePublisher
+	limit     server.RateLimit
+	now       time.Time
+	key       []byte
+	logs      *syncBuffer
+	// handler is the server, held to the OpenAPI file.
+	server, handler http.Handler
+
+	// people is what the server decides access with, and sql a connection that
+	// stays when nothing else can connect.
+	people *access.Access
+	sql    *pgx.Conn
+	// sandbox is what edity-sandbox was set up with, with ana as its
+	// Administrator, and fisioindoor what the other Site was, with someone else.
+	sandbox, fisioindoor access.SetupResult
 }
 
 func newLoginTest(t *testing.T) *loginTest {
 	t.Helper()
-	lt := &loginTest{
-		t: t, zitadel: oidctest.New(t, clientID), now: time.Now(), key: sessionKey, serviceKey: oidctest.ServiceKey(), logs: &bytes.Buffer{},
-		publisher: &fakePublisher{published: publish.Published{SHA: "4f9d2c1a7b3e8f60d5a9c2b1e7f40386a5d1c9e2", Version: release.Version{1, 4, 3}}},
+	db := postgrestest.Migrated(t)
+	pool, err := pgxpool.New(t.Context(), db.URL(database.Runtime))
+	if err != nil {
+		t.Fatal(err)
 	}
+	t.Cleanup(pool.Close)
+	lt := &loginTest{
+		t: t, zitadel: oidctest.New(t, clientID), now: time.Now(), key: sessionKey, logs: &syncBuffer{},
+		published: &fakePublisher{published: publish.Published{SHA: "4f9d2c1a7b3e8f60d5a9c2b1e7f40386a5d1c9e2", Version: release.Version{1, 4, 3}}},
+		people:    access.New(pool), sql: db.Connect(t, postgrestest.Superuser),
+	}
+	lt.publisher = lt.published
+	lt.sandbox = lt.setUp("edity-sandbox", ana, access.View, access.Edit, access.Publish)
+	lt.fisioindoor = lt.setUp("fisioindoor", oidctest.Person{Subject: "1000", Name: "The Developer"})
 	lt.start()
 	return lt
+}
+
+// setUp creates a Site and its Organization, whose Administrator is person.
+func (lt *loginTest) setUp(slug string, person oidctest.Person, permissions ...access.Action) access.SetupResult {
+	lt.t.Helper()
+	made, err := lt.people.SetUp(lt.t.Context(), access.Setup{
+		Developer:     access.Account{Issuer: lt.zitadel.Issuer(), Subject: "1000", Name: "The Developer"},
+		Administrator: access.Account{Issuer: lt.zitadel.Issuer(), Subject: person.Subject, Name: "Called otherwise before"},
+		Organization:  "The business of " + slug, Site: slug, Permissions: permissions, Reason: "a test",
+	})
+	if err != nil {
+		lt.t.Fatal(err)
+	}
+	return made
+}
+
+func (lt *loginTest) exec(sql string, args ...any) {
+	lt.t.Helper()
+	if _, err := lt.sql.Exec(lt.t.Context(), sql, args...); err != nil {
+		lt.t.Fatalf("%s: %v", sql, err)
+	}
+}
+
+// count is the one number that sql selects.
+func (lt *loginTest) count(sql string, args ...any) (n int) {
+	lt.t.Helper()
+	if err := lt.sql.QueryRow(lt.t.Context(), sql, args...).Scan(&n); err != nil {
+		lt.t.Fatalf("%s: %v", sql, err)
+	}
+	return n
+}
+
+// permit changes what ana may do on edity-sandbox.
+func (lt *loginTest) permit(permissions ...access.Action) {
+	lt.t.Helper()
+	lt.exec("DELETE FROM grant_permission WHERE grant_id = $1", *lt.sandbox.GrantID)
+	lt.exec("INSERT INTO grant_permission(grant_id, permission) SELECT $1, unnest($2::text[])", *lt.sandbox.GrantID, permissions)
+}
+
+// database lets the server reach its database, or cuts it off.
+func (lt *loginTest) database(up bool) {
+	lt.t.Helper()
+	var name string
+	if err := lt.sql.QueryRow(lt.t.Context(), "SELECT current_database()").Scan(&name); err != nil {
+		lt.t.Fatal(err)
+	}
+	limit := -1
+	if !up {
+		limit = 0
+	}
+	// It binds everyone but the superuser of lt.sql.
+	lt.exec(fmt.Sprintf("ALTER DATABASE %s CONNECTION LIMIT %d", pgx.Identifier{name}.Sanitize(), limit))
+	if !up {
+		lt.exec("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()")
+	}
 }
 
 // start builds the server from nothing but its configuration, as a new
@@ -80,24 +161,28 @@ func (lt *loginTest) start() {
 	if err != nil {
 		lt.t.Fatal(err)
 	}
-	lt.zitadel.Now = func() time.Time { return lt.now }
-	serviceUser := lt.serviceUser
-	if serviceUser == nil {
-		serviceUser = func() (login.ServiceUser, error) {
-			return login.ServiceUser{ID: oidctest.ServiceUserID, KeyID: oidctest.ServiceKeyID, Key: lt.serviceKey}, nil
-		}
-	}
 	zitadel, err := login.New(login.Options{
-		Issuer: lt.zitadel.Issuer(), ClientID: clientID, Key: lt.key, ProjectID: oidctest.ProjectID,
-		ServiceUser: serviceUser,
-		Now:         func() time.Time { return lt.now },
+		Issuer: lt.zitadel.Issuer(), ClientID: clientID, Key: lt.key, OrganizationID: peopleOrg, Access: lt.people,
+		Now: func() time.Time { return lt.now },
 	})
 	if err != nil {
 		lt.t.Fatal(err)
 	}
-	lt.handler = apitest.Handler(lt.t, server.New(sites, slog.New(slog.NewJSONHandler(lt.logs, nil)), server.Services{
-		Sessions: zitadel, Login: zitadel, Publisher: lt.publisher, Tracker: &fakeTracker{},
-	}))
+	lt.server = server.New(sites, slog.New(slog.NewJSONHandler(lt.logs, nil)), server.Services{
+		Sessions: zitadel, Access: lt.people, Login: zitadel, Publisher: lt.publisher, RateLimit: lt.limit,
+		Tracker: &fakeTracker{progress: progress.Progress{Stage: progress.Validating, Version: release.Version{1, 4, 3}}},
+	})
+	lt.handler = apitest.Handler(lt.t, lt.server)
+}
+
+// loggedIn is a browser where ana logged in.
+func (lt *loginTest) loggedIn() *browser {
+	lt.t.Helper()
+	b := lt.browser("sandbox.example.com")
+	if rec := b.logIn(ana, "/_edity/login"); rec.Code != http.StatusSeeOther {
+		lt.t.Fatalf("logging in: status = %d, want %d: %s", rec.Code, http.StatusSeeOther, rec.Body)
+	}
+	return b
 }
 
 // A browser keeps cookies as a real one does, by host, path and expiry.
@@ -178,12 +263,32 @@ func (b *browser) session() *httptest.ResponseRecorder {
 // publish sends a Publish from the Site's own page, as the Editor does.
 func (b *browser) publish() *httptest.ResponseRecorder {
 	b.lt.t.Helper()
-	return b.send(http.MethodPost, "/_edity/api/publish", func(r *http.Request) {
+	return b.send(http.MethodPost, "/_edity/api/publish", publishing(draft))
+}
+
+// publishing makes a request the Editor's Publish of body.
+func publishing(body string) func(*http.Request) {
+	return func(r *http.Request) {
 		fromTheSite(r)
 		r.Header.Set("Content-Type", "application/json")
-		r.Body = io.NopCloser(strings.NewReader(draft))
-		r.ContentLength = int64(len(draft))
-	})
+		r.Body = io.NopCloser(strings.NewReader(body))
+		r.ContentLength = int64(len(body))
+	}
+}
+
+func mustURL(t *testing.T, text string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u
+}
+
+// progress asks how far a Publish has got.
+func (b *browser) progress() *httptest.ResponseRecorder {
+	b.lt.t.Helper()
+	return b.get("/_edity/api/publish/" + commit)
 }
 
 func responseCookie(t *testing.T, rec *httptest.ResponseRecorder, name string) *http.Cookie {
@@ -198,7 +303,7 @@ func responseCookie(t *testing.T, rec *httptest.ResponseRecorder, name string) *
 	return nil
 }
 
-func TestALoginWithTheSitesRoleSetsTheSessionAndTheMarker(t *testing.T) {
+func TestALoginWithAccessSetsTheSessionAndTheMarker(t *testing.T) {
 	lt := newLoginTest(t)
 	b := lt.browser("sandbox.example.com")
 
@@ -248,58 +353,30 @@ func noSession(t *testing.T, rec *httptest.ResponseRecorder) {
 	}
 }
 
-func TestALoginWithoutTheSitesRoleGetsNoSession(t *testing.T) {
-	allRoles := func(claims map[string]any) {
-		claims["urn:zitadel:iam:org:project:roles"] = map[string]map[string]string{
-			"site:fisioindoor": {fisioindoorOrg: "edity.zitadel.example.com"},
+// sessionEnded fails t unless rec cleared both of the session's cookies and
+// the browser is logged out.
+func sessionEnded(t *testing.T, b *browser, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	for name, path := range map[string]string{"edity_session": "/_edity/api", "edity": "/"} {
+		if c := responseCookie(t, rec, name); c == nil || c.MaxAge >= 0 || c.Path != path {
+			t.Errorf("cookie %s = %+v, want it cleared on %s", name, c, path)
 		}
 	}
-	for name, c := range map[string]struct {
-		roles []string
-		edit  func(map[string]any)
-	}{
-		"no role":             {roles: nil},
-		"another Site's role": {roles: []string{"site:fisioindoor"}},
-		// A project can assert every role whatever the scope asked for.
-		"another Site's role asserted": {roles: []string{"site:fisioindoor"}, edit: allRoles},
-	} {
-		t.Run(name, func(t *testing.T) {
-			lt := newLoginTest(t)
-			lt.zitadel.EditUserInfo = c.edit
-			b := lt.browser("sandbox.example.com")
-			person := ana
-			person.Roles = c.roles
-
-			rec := b.logIn(person, "/_edity/login")
-
-			if rec.Code != http.StatusForbidden {
-				t.Errorf("status = %d, want %d: %s", rec.Code, http.StatusForbidden, rec.Body)
-			}
-			noSession(t, rec)
-			if rec := b.session(); rec.Code != http.StatusUnauthorized {
-				t.Errorf("GET session: status = %d, want 401: %s", rec.Code, rec.Body)
-			}
-		})
+	if rec := b.session(); rec.Code != http.StatusUnauthorized {
+		t.Errorf("GET session: status = %d, want 401: %s", rec.Code, rec.Body)
 	}
 }
 
-func TestALoginAsksForItsOwnSitesOrganization(t *testing.T) {
+func TestEveryLoginAsksForEditysPeopleAndTheirAddress(t *testing.T) {
 	lt := newLoginTest(t)
-	for host, want := range map[string]string{
-		"sandbox.example.com": sandboxOrg, "www.sandbox.example.com": sandboxOrg, "fisioindoor.example.com": fisioindoorOrg,
-	} {
+	for _, host := range []string{"sandbox.example.com", "www.sandbox.example.com", "fisioindoor.example.com"} {
 		u, err := url.Parse(lt.browser(host).started())
 		if err != nil {
 			t.Fatal(err)
 		}
-		var asked []string
-		for scope := range strings.FieldsSeq(u.Query().Get("scope")) {
-			if org, ok := strings.CutPrefix(scope, "urn:zitadel:iam:org:id:"); ok {
-				asked = append(asked, org)
-			}
-		}
-		if !slices.Equal(asked, []string{want}) {
-			t.Errorf("%s asks for the organizations %v, want only %s", host, asked, want)
+		want := []string{"openid", "profile", "email", "urn:zitadel:iam:org:id:" + peopleOrg}
+		if got := strings.Fields(u.Query().Get("scope")); !slices.Equal(got, want) {
+			t.Errorf("%s asks for %q, want %q", host, got, want)
 		}
 	}
 }
@@ -321,64 +398,48 @@ func askingFor(t *testing.T, authorize, org string) string {
 	return withQuery(t, authorize, "scope", strings.Join(scopes, " "))
 }
 
-func TestALoginBySomeoneOfAnotherOrganizationGetsNoSession(t *testing.T) {
+func TestAnAccountOfAnotherOrganizationIsRefused(t *testing.T) {
 	for name, c := range map[string]struct {
 		person oidctest.Person
 		org    string
 		edit   func(map[string]any)
 	}{
 		"asking for no organization": {person: outsider},
-		"asking for their own":       {person: outsider, org: fisioindoorOrg},
+		"asking for their own":       {person: outsider, org: otherOrg},
 		// Zitadel then leaves out the person's organization, so the server
-		// can't tell whose Client this is.
-		"of the Site's organization, asking for none": {person: ana},
-		"with the Site's organization only as the one asked for": {person: ana, org: sandboxOrg, edit: func(claims map[string]any) {
-			claims["urn:zitadel:iam:user:resourceowner:id"] = fisioindoorOrg
+		// can't tell whose account this is.
+		"of Edity's people, asking for none": {person: ana},
+		"with the right organization only as the one asked for": {person: ana, org: peopleOrg, edit: func(claims map[string]any) {
+			claims["urn:zitadel:iam:user:resourceowner:id"] = otherOrg
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			lt := newLoginTest(t)
-			b := lt.browser("sandbox.example.com")
-			b.logIn(ana, "/_edity/login")
+			b := lt.loggedIn()
 			lt.zitadel.EditUserInfo = c.edit
 
 			rec := b.get(lt.zitadel.LogIn(t, askingFor(t, b.started(), c.org), c.person))
 
-			if rec.Code != http.StatusForbidden {
-				t.Errorf("status = %d, want %d: %s", rec.Code, http.StatusForbidden, rec.Body)
-			}
+			wantRefusal(t, rec, "wrong_account")
 			noSession(t, rec)
 			sessionEnded(t, b, rec)
+			if got := lt.count("SELECT count(*) FROM identity_account WHERE subject = $1", outsider.Subject); got != 0 {
+				t.Error("the outsider became a Person")
+			}
 		})
-	}
-}
-
-func TestALoginWithoutTheRoleEndsTheSessionTheBrowserHad(t *testing.T) {
-	lt := newLoginTest(t)
-	b := lt.browser("sandbox.example.com")
-	b.logIn(ana, "/_edity/login")
-	person := ana
-	person.Roles = nil
-
-	if rec := b.logIn(person, "/_edity/login"); rec.Code != http.StatusForbidden {
-		t.Fatalf("status = %d, want %d", rec.Code, http.StatusForbidden)
-	}
-
-	if rec := b.session(); rec.Code != http.StatusUnauthorized {
-		t.Errorf("GET session: status = %d, want 401: %s", rec.Code, rec.Body)
 	}
 }
 
 func TestASessionKnowsWhoLoggedIn(t *testing.T) {
 	lt := newLoginTest(t)
-	b := lt.withRole()
+	b := lt.loggedIn()
 
 	if rec := b.publish(); rec.Code != http.StatusAccepted {
 		t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusAccepted, rec.Body)
 	}
 
-	if got := lt.publisher.clients[0].ID; got != ana.Subject {
-		t.Errorf("the Client's ID = %q, want Zitadel's user ID %q", got, ana.Subject)
+	if got := lt.published.clients[0].Name; got != ana.Name {
+		t.Errorf("the Client's name = %q, want %q", got, ana.Name)
 	}
 }
 
@@ -433,6 +494,13 @@ func TestASessionLastsThirtyDays(t *testing.T) {
 func TestASessionIsOnlyForItsOwnSite(t *testing.T) {
 	lt := newLoginTest(t)
 	sealed := responseCookie(t, lt.browser("sandbox.example.com").logIn(ana, "/_edity/login"), "edity_session").Value
+	// Ana may do the same on the other Site, once she logs in there.
+	lt.exec("INSERT INTO member(organization_id, id, actor_id) VALUES ($1, $2, $2)", lt.fisioindoor.OrganizationID, lt.sandbox.AdministratorID)
+	lt.exec("INSERT INTO organization_access(id, organization_id, member_id, given_by) VALUES ($1, $2, $1, $1)", lt.sandbox.AdministratorID, lt.fisioindoor.OrganizationID)
+	lt.exec("INSERT INTO organization_grant_permission(grant_id, permission) SELECT $1, name FROM permission", lt.sandbox.AdministratorID)
+	if rec := lt.browser("fisioindoor.example.com").logIn(ana, "/_edity/login"); rec.Code != http.StatusSeeOther {
+		t.Fatalf("logging in on the other Site: status = %d: %s", rec.Code, rec.Body)
+	}
 
 	rec := lt.browser("fisioindoor.example.com").send(http.MethodGet, "/_edity/api/session", func(r *http.Request) {
 		r.AddCookie(&http.Cookie{Name: "edity_session", Value: sealed})
@@ -558,7 +626,6 @@ func TestWhatIsNotTheEndOfThisBrowsersLoginGetsNoSession(t *testing.T) {
 			lt.zitadel.EditUserInfo = func(c map[string]any) { c["sub"] = "9999" }
 			return forged(lt, b)
 		},
-		// Each Publish asks Zitadel about the session's user.
 		"no one's ID token and userinfo": func(lt *loginTest, b *browser) *httptest.ResponseRecorder {
 			lt.zitadel.EditIDToken = func(c map[string]any) { delete(c, "sub") }
 			lt.zitadel.EditUserInfo = func(c map[string]any) { delete(c, "sub") }
@@ -627,27 +694,25 @@ func TestOfTwoOverlappingLoginsTheNewestFinishes(t *testing.T) {
 	}
 }
 
-func TestALoginWithNoNameGetsNoSession(t *testing.T) {
+func TestALoginWithoutAFitNameGetsNoSession(t *testing.T) {
 	for name, edit := range map[string]func(map[string]any){
 		"empty":       func(c map[string]any) { c["name"] = "" },
 		"only spaces": func(c map[string]any) { c["name"] = "  \t " },
 		"left out":    func(c map[string]any) { delete(c, "name") },
+		"an address":  func(c map[string]any) { c["name"] = "ana@example.com" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			lt := newLoginTest(t)
-			b := lt.browser("sandbox.example.com")
-			b.logIn(ana, "/_edity/login")
+			b := lt.loggedIn()
 			lt.zitadel.EditUserInfo = edit
 
 			rec := b.logIn(ana, "/_edity/login")
 
-			if rec.Code != http.StatusForbidden {
-				t.Errorf("status = %d, want %d: %s", rec.Code, http.StatusForbidden, rec.Body)
+			if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "name") {
+				t.Errorf("status = %d, want %d and a word about the name: %s", rec.Code, http.StatusForbidden, rec.Body)
 			}
 			noSession(t, rec)
-			if rec := b.session(); rec.Code != http.StatusUnauthorized {
-				t.Errorf("GET session: status = %d, want 401: %s", rec.Code, rec.Body)
-			}
+			sessionEnded(t, b, rec)
 		})
 	}
 }

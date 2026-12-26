@@ -26,18 +26,17 @@ linux-x64 = { checksum = "sha256:53ca01952cb581145e4fb16b6b3b675da345a82879f3507
 
 # Placeholders so that mise run dev and the sandbox checks, which read the whole
 # configuration, can start. The login answers 503 until Infisical's dev secrets
-# hold Zitadel's real values, which take the place of these. The session key is
-# new each time: anyone can read a fixed one here, and forge a session on a dev
-# server that holds the publisher's real key. The service key is the key of no
-# user at Zitadel, so a copy of it opens nothing. Making one takes a moment, so
-# mise keeps it, and every mise command does not pay for it. Node, declared
-# above, makes it (tools = true), so nothing but what this file declares is
-# needed, and a failure stops mise instead of leaving an empty key.
+# hold Zitadel's real values, which take the place of these, and so does
+# everything that asks what someone may do until they hold a database's address.
+# The names never resolve (RFC 6761). An EDITY_DATABASE_URL that is set already
+# stays, so that the commands can be run on a database of one's own. The session
+# key is new each time: anyone can read a fixed one here, and forge a session on
+# a dev server that holds the publisher's real key.
 [env]
 EDITY_ZITADEL_ISSUER = "https://zitadel.invalid"
 EDITY_ZITADEL_CLIENT_ID = "dev"
-EDITY_ZITADEL_PROJECT_ID = "dev"
-EDITY_ZITADEL_SERVICE_KEY = { value = '''{{ exec(command=`node -e "const {privateKey: key} = require('node:crypto').generateKeyPairSync('rsa', {modulusLength: 2048, publicKeyEncoding: {type: 'spki', format: 'pem'}, privateKeyEncoding: {type: 'pkcs8', format: 'pem'}}); process.stdout.write(JSON.stringify({type: 'serviceaccount', keyId: 'dev', userId: 'dev', key}))"`, cache_key='edity-server-placeholder-service-key') }}''', tools = true }
+EDITY_ZITADEL_ORGANIZATION_ID = "1"
+EDITY_DATABASE_URL = "{{ get_env(name='EDITY_DATABASE_URL', default='postgres://edity_runtime@database.invalid/edity?sslmode=verify-full') }}"
 EDITY_SESSION_KEY = "{{ exec(command='head -c 32 /dev/urandom | base64') }}"
 # The platform's rollout status service answers only inside the cluster, so
 # outside it the progress of a released Publish answers 503. The name never

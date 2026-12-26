@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/RMYPG/edity-server/internal/access"
 	"github.com/RMYPG/edity-server/internal/github"
 	"github.com/RMYPG/edity-server/internal/progress"
 	"github.com/RMYPG/edity-server/internal/release"
@@ -27,9 +28,9 @@ type Tracker interface {
 const progressTimeout = 25 * time.Second
 
 type progressHandler struct {
-	sessions Sessions
-	tracker  Tracker
-	logger   *slog.Logger
+	gate    gate
+	tracker Tracker
+	logger  *slog.Logger
 }
 
 // ServeHTTP answers GET /_edity/api/publish/{sha}.
@@ -39,8 +40,7 @@ func (h *progressHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "The request does not come from the Site's own origin.", http.StatusForbidden)
 		return
 	}
-	if _, ok := h.sessions.Client(r, s); !ok {
-		http.Error(w, "No session: log in to follow a Publish.", http.StatusUnauthorized)
+	if _, ok := h.gate.enter(w, r, s, access.View); !ok {
 		return
 	}
 	commit := r.PathValue("sha")

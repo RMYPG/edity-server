@@ -15,6 +15,8 @@ import (
 type Services struct {
 	// Sessions is NoSessions when it is nil.
 	Sessions Sessions
+	// Access says what the Person of a session may do.
+	Access Access
 	// Login logs Clients in and out.
 	Login     Login
 	Publisher Publisher
@@ -35,20 +37,21 @@ func New(sites *site.Registry, logger *slog.Logger, services Services) http.Hand
 	if limit.Burst == 0 || limit.Every == 0 {
 		limit = DefaultRateLimit
 	}
+	gate := gate{sessions: services.Sessions, access: services.Access, logger: logger}
 	api := http.NewServeMux()
 	api.Handle("POST /_edity/api/publish", &publishHandler{
-		sessions:  services.Sessions,
+		gate:      gate,
 		publisher: services.Publisher,
 		reporter:  services.Reporter,
 		limit:     newLimiter(limit, time.Now),
 		logger:    logger,
 	})
 	api.Handle("GET /_edity/api/publish/{sha}", &progressHandler{
-		sessions: services.Sessions,
-		tracker:  services.Tracker,
-		logger:   logger,
+		gate:    gate,
+		tracker: services.Tracker,
+		logger:  logger,
 	})
-	login := &loginHandler{login: services.Login, sessions: services.Sessions, logger: logger}
+	login := &loginHandler{login: services.Login, gate: gate, logger: logger}
 	api.HandleFunc("GET /_edity/login", login.start)
 	api.HandleFunc("GET /_edity/api/auth/callback", login.finish)
 	api.HandleFunc("POST /_edity/api/auth/logout", login.logout)
