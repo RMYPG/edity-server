@@ -96,6 +96,9 @@ func TestEachStepTakesItsOwnPermission(t *testing.T) {
 			other := lt.browser("sandbox.example.com")
 			rec := other.logIn(ana, "/_edity/login")
 			wantAnswer(t, "a new login", rec, c.login)
+			if told := strings.Contains(rec.Body.String(), "no Sites yet"); told != (c.login == none) {
+				t.Errorf("a new login: told they have no Sites yet = %t: %s", told, rec.Body)
+			}
 			if c.login != in {
 				noSession(t, rec)
 				wantAnswer(t, "the Editor's start after it", other.session(), signedOut)
@@ -367,14 +370,19 @@ func TestOnlyASessionOfThisFormatAndPurposeCounts(t *testing.T) {
 
 func TestWithoutItsDatabaseTheServerLetsNobodyInAndStaysUp(t *testing.T) {
 	lt := newLoginTest(t)
-	b, late := lt.loggedIn(), lt.browser("sandbox.example.com")
+	b, late, shared := lt.loggedIn(), lt.browser("sandbox.example.com"), lt.loggedIn()
 	callback := lt.zitadel.LogIn(t, late.started(), ana)
+	another := lt.zitadel.LogIn(t, shared.started(), luis)
 
 	lt.database(false)
 
 	rec := late.get(callback)
 	wantAnswer(t, "finishing a login", rec, "503")
 	noSession(t, rec)
+	// Luis must not go on as Ana, who used his browser before.
+	rec = shared.get(another)
+	wantAnswer(t, "finishing a login after someone else's", rec, "503")
+	sessionEnded(t, shared, rec)
 	for name, rec := range map[string]*httptest.ResponseRecorder{"the Editor's start": b.session(), "a Publish": b.publish(), "its progress": b.progress()} {
 		wantAnswer(t, name, rec, "503")
 		if len(rec.Result().Cookies()) > 0 {

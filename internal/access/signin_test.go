@@ -128,6 +128,11 @@ func TestANameNobodyShouldSeeIsRefusedAndChangesNothing(t *testing.T) {
 		"spaces":             " \t\u00a0\u3000",
 		"an address":         "ana@example.com",
 		"with an address":    "Ana <ana@example.com>",
+		"a wide at sign":     "ana\uff20example.com",
+		"a small at sign":    "ana\ufe6bexample.com",
+		"a blank letter":     "\u3164",
+		"blank letters":      "\u115f\u1160",
+		"a blank one inside": "Ana\u3164García",
 		"two lines":          "Ana\nGarcía",
 		"a null character":   "Ana\x00",
 		"turned around":      "Ana \u202eaícraG",
@@ -218,8 +223,12 @@ func TestSigningInWithoutADatabaseIsNoAnswer(t *testing.T) {
 	}
 	w.exec("SELECT pg_advisory_xact_lock($1)", int64(access.ChangeLock))
 	w.WaitAtMost(100 * time.Millisecond)
-	if got, err := w.SignIn(t.Context(), access.Account{Issuer: issuer, Subject: "2200", Name: "Ana Pérez"}); err == nil || got != (access.Login{}) {
+	if got, err := w.SignIn(t.Context(), access.Account{Issuer: issuer, Subject: "new", Name: "Luis Pérez"}); err == nil || got != (access.Login{}) {
 		t.Errorf("behind another change: SignIn = %+v, %v, want an error", got, err)
+	}
+	// Whoever is known has nothing to wait for.
+	if again := w.signIn("2200", "Ana Pérez"); again != in || w.name(in) != "Ana Pérez" {
+		t.Errorf("behind another change, a known account = %+v, called %q", again, w.name(in))
 	}
 	if err := tx.Rollback(t.Context()); err != nil {
 		t.Fatal(err)

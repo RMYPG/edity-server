@@ -330,13 +330,11 @@ func (z *Zitadel) Finish(w http.ResponseWriter, r *http.Request, s site.Site) (s
 		return "", err
 	}
 	sess, err := z.admit(r.Context(), s, who)
-	var refused *RefusedError
-	if errors.As(err, &refused) || errors.Is(err, ErrUnfitName) {
-		// Whoever logged in here before them, or they themselves before their
-		// access was taken away, is no longer the one at this browser.
-		clearSession(w, r)
-	}
 	if err != nil {
+		// Someone authenticated, so whoever logged in here before may no
+		// longer be the one at this browser. That holds too when the database
+		// can't tell who they are.
+		clearSession(w, r)
 		return "", err
 	}
 	sealed, err := z.sealer.seal(sessionCookie.name, sess)
