@@ -44,36 +44,48 @@ func (a *Access) SignIn(ctx context.Context, account Account) (Login, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, a.timeout)
 	defer cancel()
-	var in Login
-	// One change at a time, so of two first sign-ins of an account the second
-	// finds the Person the first created.
-	err := a.change(ctx, func(tx pgx.Tx) error {
-		person, _, err := findPerson(ctx, tx, account.Issuer, account.Subject)
-		switch {
-		case errors.Is(err, ErrNoPerson):
-			if person, err = createPerson(ctx, tx, account); err != nil {
+	in, err := a.recognize(ctx, account)
+	if errors.Is(err, ErrNoPerson) {
+		// One change at a time, so of two first sign-ins of an account the
+		// second finds the Person the first created. Only a first one waits
+		// for its turn.
+		err = a.change(ctx, func(tx pgx.Tx) error {
+			_, _, err := findPerson(ctx, tx, account.Issuer, account.Subject)
+			if !errors.Is(err, ErrNoPerson) {
 				return err
 			}
-			if err := recordSignIn(ctx, tx, person); err != nil {
+			person, err := createPerson(ctx, tx, account)
+			if err != nil {
 				return err
 			}
-		case err != nil:
-			return err
-		default:
-			// Whoever was erased stays without a name.
-			if _, err := tx.Exec(ctx, "UPDATE person SET display_name = $2 WHERE id = $1 AND deleted_at IS NULL AND display_name <> $2",
-				person, account.Name); err != nil {
-				return err
-			}
+			return recordSignIn(ctx, tx, person)
+		})
+		if err == nil {
+			in, err = a.recognize(ctx, account)
 		}
-		return tx.QueryRow(ctx, `SELECT person.id, identity_account.id, session_epoch
-			FROM identity_account JOIN person ON person.id = person_id WHERE issuer = $1 AND subject = $2`,
-			account.Issuer, account.Subject).Scan(&in.PersonID, &in.AccountID, &in.Epoch)
-	})
+	}
 	if err != nil {
 		return Login{}, fmt.Errorf("signing in: %w", err)
 	}
 	return in, nil
+}
+
+// recognize returns the Login of the Person whose account it is, and gives
+// them its name, or returns ErrNoPerson.
+func (a *Access) recognize(ctx context.Context, account Account) (in Login, err error) {
+	// Whoever was erased stays without a name.
+	if _, err := a.db.Exec(ctx, `UPDATE person SET display_name = $3 FROM identity_account
+		WHERE person.id = person_id AND issuer = $1 AND subject = $2 AND deleted_at IS NULL AND display_name <> $3`,
+		account.Issuer, account.Subject, account.Name); err != nil {
+		return Login{}, err
+	}
+	err = a.db.QueryRow(ctx, `SELECT person.id, identity_account.id, session_epoch
+		FROM identity_account JOIN person ON person.id = person_id WHERE issuer = $1 AND subject = $2`,
+		account.Issuer, account.Subject).Scan(&in.PersonID, &in.AccountID, &in.Epoch)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Login{}, ErrNoPerson
+	}
+	return in, err
 }
 
 // recordSignIn appends to history that person was created by signing in for
@@ -107,14 +119,16 @@ func (a *Access) SignedIn(ctx context.Context, in Login) (name string, err error
 // nobody sees, such as those that turn the text around, could pass one name
 // for another. Joiners are the exception, since some languages write with them.
 func fitName(name string) bool {
-	if !utf8.ValidString(name) || strings.Contains(name, "@") {
+	if !utf8.ValidString(name) || strings.ContainsAny(name, "@\uff20\ufe6b") {
 		return false
 	}
 	legible := false
 	for _, r := range name {
 		legible = legible || unicode.IsLetter(r) || unicode.IsNumber(r)
+		// Letters that show nothing, such as the Hangul fillers.
+		blank := unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r)
 		joiner := r == '\u200c' || r == '\u200d'
-		if !unicode.IsGraphic(r) && !joiner {
+		if blank || !unicode.IsGraphic(r) && !joiner {
 			return false
 		}
 	}

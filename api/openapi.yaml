@@ -199,7 +199,9 @@ paths:
         '503':
           description: |
             Zitadel or Edity's database could not be reached, so the Client
-            can't log in for now. No session.
+            can't log in for now. No session. When it is the database, any
+            session the browser had is cleared too: someone else may have
+            logged in.
           content:
             text/plain:
               schema:
@@ -576,7 +578,8 @@ components:
 
         - `paused`: a pause is all that stops the Client.
         - `permission_denied`: they have access to the Site, but not for this.
-          Also a Publish that writes a kind of Field no Permission covers.
+          Also a Publish that writes a List with a kind of Field inside that
+          no Permission covers. A Change straight to such a Field is a 422.
         - `expired`: their access ended on its date.
         - `no_access`: they have none: it was removed or never given, or the
           Site or the Organization is closed.
