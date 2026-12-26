@@ -83,7 +83,7 @@ An account gets 403 and no session, with the reason in words and its code, when:
 
 - it is of another Zitadel organization than `EDITY_ZITADEL_ORGANIZATION_ID` (`wrong_account`). The login asks Zitadel for that organization, with the scope `urn:zitadel:iam:org:id:<id>`, but the scope travels in a URL the browser can change, and Zitadel lets in accounts of the organization its Project is in. So the server checks the account's own organization, `urn:zitadel:iam:user:resourceowner:id` in userinfo. Zitadel leaves that claim out unless a scope asks for it, and a login whose scope was taken out is refused too;
 - its email address isn't confirmed (`email_unverified`);
-- its name can't be shown to other people: it is blank, an email address, or holds characters nobody sees. This one has no code, and the Developer fixes the name in Zitadel;
+- its name can't be shown to other people: it is blank, an email address, or holds characters nobody sees. This one has no code: only the person reads it, on that page, and it says that the Developer has to fix the name, in Zitadel;
 - its Person may not view the Site, for one of the [reasons](#who-may-do-what) access gives. Someone with no Site at all, as at a first login, is told that they have no Sites yet.
 
 A Person is found by the issuer and the subject of their account, never by name or address. The first login of an account creates its Person, with no access, and history records that they did it themselves. Each later login gives the Person the account's name of the day.
@@ -140,7 +140,7 @@ It prints the IDs of the Person and the Organization, which `show` explains, and
 
 Edity keeps its own record of who may do what on which Site, in a PostgreSQL 18 database that belongs to this server. Its [spec](https://github.com/RMYPG/edity/blob/main/.scratch/edity-access/spec.md) says what an Organization, a Member, a Grant and a Permission cap are. Nothing else decides: no role in Zitadel counts, and without an answer from the database the answer is no.
 
-`internal/access` is the only code that reads or changes it. `Check` tells whether an Actor may do something on a Site, why not, and for which Organization. `Sites` lists the Sites they may do it on. `SignIn` finds or creates the Person who logs in. Each reads the database afresh, and an error means the database gave no answer: that is a 503, never a yes.
+`internal/access` is the only code that reads or changes it. `Check` tells whether an Actor may do something on a Site, why not, and for which Organization. `CheckAll` answers for all they may do on one Site at once. `Sites` lists the Sites they may do something on. `SignIn` finds or creates the Person who logs in. Each reads the database afresh, and an error means the database gave no answer: that is a 503, never a yes.
 
 | Permission | Needed for |
 | --- | --- |
@@ -148,7 +148,7 @@ Edity keeps its own record of who may do what on which Site, in a PostgreSQL 18 
 | `edit` | `GET /_edity/api/session`, which the Editor asks before it starts, and every Change in a Publish |
 | `publish` | Publishing |
 
-A refusal's message ends with its reason's code in brackets. The reasons, the first that applies in this order, are:
+The API answers a refusal with a 403 and its reason as JSON, `{"reason": "no_access"}`. The login callback, which the browser shows as a page, says it in words instead, with the code in brackets for the Developer. The reasons, the first that applies in this order, are:
 
 | Reason | Means |
 | --- | --- |
@@ -156,6 +156,10 @@ A refusal's message ends with its reason's code in brackets. The reasons, the fi
 | `permission_denied` | They have access, but not for this |
 | `expired` | Their access ended on its date |
 | `no_access` | They have none: removed, never given, or the Site or the Organization is closed |
+
+A client accepts reasons it doesn't know, since a newer server may add some.
+
+`GET /_edity/api/session` answers 200 only to someone who may edit, with their `permissions` now and, when they may not publish, the `reason`. So the Editor tells whoever may edit but not publish before they start. `publish` is among them only if they could publish what they edit: someone who holds `edit` for one Organization and `publish` for another can't. Whoever may view the Site but not edit it gets a 403 like any other refusal, `permission_denied`: the Editor has nothing to offer them, and an earlier Editor, which doesn't read `permissions`, then doesn't open for them either. This route's 403 has the Client's `locale` besides the reason, since the Editor has no session to take its language from.
 
 The commands are subcommands of the same binary, each in a file of its own in `cmd/edity-server`. They read `EDITY_DATABASE_URL`, a `postgres://` URL with the role to connect as. It needs `sslmode=verify-full`, unless the database is on the same machine. All but `migrate` and `who` read `EDITY_ZITADEL_ISSUER` too: an account is an issuer and a subject. Each prints its answer as JSON, and `-h` lists its flags.
 

@@ -38,6 +38,12 @@ info:
     hostnames, and `http://<hostname>` too when the hostname is a loopback
     one such as `localhost`, on any port, as in development.
 
+    What a Client may do is decided at each request, so any answer may be the
+    first to say that it changed. A client of this API accepts a reason or a
+    Permission it doesn't know: a newer server may add some, and a client that
+    was built before still has to say something sensible. It takes an unknown
+    reason as a refusal like any other, and an unknown Permission as nothing.
+
     Sites built with an older Editor keep calling the server, so a change to
     this file keeps the calls of earlier Editors working.
   contact:
@@ -176,8 +182,9 @@ paths:
           description: |
             The person who logged in may not view the Site, or their account
             can't be let in. No session, and any session the browser had is
-            cleared (A1). The message says why, for the person themselves, and
-            ends with one of these codes in brackets:
+            cleared (A1). The browser shows the message as a page, so it says
+            why in words, for the person themselves. For the Developer they
+            tell, it ends with one of these codes in brackets:
 
             - `permission_denied`: they have access to the Site, but not to
               view it.
@@ -190,6 +197,8 @@ paths:
 
             It has no code when the account has no name that can be shown to
             other people: none, an email address, or characters nobody sees.
+            The Editor never reads this answer, and the message says what the
+            Developer has to fix.
           content:
             text/plain:
               schema:
@@ -240,24 +249,58 @@ paths:
       tags: [Login]
       summary: Who is logged in
       description: |
-        The Client the session is for, when they may edit the Site. The session
-        cookie is `HttpOnly`, so the Editor asks here before it starts, and
-        removes itself on a 401 (A4).
+        The Client the session is for, when they may edit the Site, and what
+        else they may do. The session cookie is `HttpOnly`, so the Editor asks
+        here before it starts, and removes itself on a 401 (A4).
+
+        Whoever may not edit gets a 403 with the reason, even if they may view
+        the Site or publish: the Editor has nothing to offer them but that
+        reason. So a 200 always means that the Editor may start, also to a
+        client that doesn't read `permissions`.
       responses:
         '200':
-          description: The Client is logged in.
+          description: The Client is logged in, and may edit the Site.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Session'
-              example:
-                name: Ana García
-                locale: es
-                site: edity-sandbox
+              examples:
+                everything:
+                  summary: They may edit and publish
+                  value:
+                    name: Ana García
+                    locale: es
+                    site: edity-sandbox
+                    permissions: [view, edit, publish]
+                editOnly:
+                  summary: They may edit but not publish
+                  value:
+                    name: Ana García
+                    locale: es
+                    site: edity-sandbox
+                    permissions: [view, edit]
+                    reason: permission_denied
         '401':
           $ref: '#/components/responses/NoSession'
         '403':
-          $ref: '#/components/responses/Refused'
+          description: |
+            The Client may not edit the Site, whatever else they may do there.
+            The session stays, since access can come back. The answer has the
+            Client's language besides the reason, since the Editor has no
+            session to take it from.
+
+            A request from another origin, as in `ForeignOrigin`, is answered
+            in text.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionRefusal'
+              example:
+                reason: paused
+                locale: es
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/Message'
         '404':
           $ref: '#/components/responses/UnknownSite'
         '503':
@@ -569,21 +612,19 @@ components:
       description: |
         The request comes from another origin, as in `ForeignOrigin`, or the
         Client may not do what it asks for. Viewing the Site covers a Publish's
-        progress, editing it the Editor's start, and publishing takes a
-        Permission of its own besides the one to edit. The session stays, since
-        access can come back. Nothing was committed.
+        progress, and publishing takes a Permission of its own besides the one
+        to edit. The session stays, since access can come back. Nothing was
+        committed.
 
-        A refusal's message ends with its reason's code in brackets, the first
-        that applies of:
-
-        - `paused`: a pause is all that stops the Client.
-        - `permission_denied`: they have access to the Site, but not for this.
-          Also a Publish that writes a List with a kind of Field inside that
-          no Permission covers. A Change straight to such a Field is a 422.
-        - `expired`: their access ended on its date.
-        - `no_access`: they have none: it was removed or never given, or the
-          Site or the Organization is closed.
+        What the Client may not do is answered as JSON, with the reason. A
+        request from another origin, which the Editor never makes, is answered
+        in text.
       content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Refusal'
+          example:
+            reason: no_access
         text/plain:
           schema:
             $ref: '#/components/schemas/Message'
@@ -612,7 +653,7 @@ components:
     Session:
       description: The Client a session is for.
       type: object
-      required: [name, locale, site]
+      required: [name, locale, site, permissions]
       additionalProperties: false
       properties:
         name:
@@ -627,6 +668,72 @@ components:
         site:
           description: The Site's `id` in the server's Sites file, such as `edity-sandbox`.
           type: string
+        permissions:
+          description: |
+            What the Client may do on the Site now, each once. A pause leaves
+            out what it stops. In a session `edit` is always there.
+
+            - `view`: follow a Publish's progress.
+            - `edit`: edit the Site's content in the Editor.
+            - `publish`: publish what they edit.
+
+            A newer server may add others.
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+          examples:
+            - [view, edit, publish]
+        reason:
+          description: |
+            Why the Client may not publish, when `publish` is not among
+            `permissions`, and only then.
+          $ref: '#/components/schemas/Reason'
+
+    Refusal:
+      description: Why the Client may not do what they asked for.
+      type: object
+      required: [reason]
+      additionalProperties: false
+      properties:
+        reason:
+          $ref: '#/components/schemas/Reason'
+
+    SessionRefusal:
+      description: Why the Client may not edit the Site, and the language to say it in.
+      type: object
+      required: [reason, locale]
+      additionalProperties: false
+      properties:
+        reason:
+          $ref: '#/components/schemas/Reason'
+        locale:
+          description: The Client's locale, as in `Session`.
+          type: string
+
+    Reason:
+      description: |
+        The code of a reason: one of `KnownReason`, or one that a newer server
+        added, which a client takes as a refusal like any other.
+      anyOf:
+        - $ref: '#/components/schemas/KnownReason'
+        - type: string
+
+    KnownReason:
+      description: |
+        The reasons this version of the server gives. When several apply, it is
+        the first of them:
+
+        - `paused`: a pause of the Site or of an Organization is all that stops
+          the Client.
+        - `permission_denied`: they have access to the Site, but not for this.
+          Also a Publish that writes a List with a kind of Field inside that no
+          Permission covers. A Change straight to such a Field is a 422.
+        - `expired`: their access ended on its date.
+        - `no_access`: they have none: it was removed or never given, or the
+          Site or the Organization is closed.
+      type: string
+      enum: [paused, permission_denied, expired, no_access]
 
     PublishRequest:
       description: The Changes of a Draft on one page, as Publish sends them (P3).

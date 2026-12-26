@@ -63,6 +63,11 @@ func (everyone) Check(context.Context, access.Actor, access.Action, access.Targe
 	return access.Decision{Allowed: true, OrganizationID: new(uuid.New()), MemberID: new(uuid.New())}, nil
 }
 
+func (everyone) CheckAll(context.Context, access.Actor, uuid.UUID) (access.Decisions, error) {
+	yes := access.Decision{Allowed: true}
+	return access.Decisions{View: yes, Edit: yes, Publish: yes}, nil
+}
+
 // fakePublisher records what it is asked to publish, and answers as told. Like
 // a real one, it publishes only once it is authorized to.
 type fakePublisher struct {
