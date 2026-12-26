@@ -14,7 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-var released = []string{"0001_access", "0002_rights"}
+var released = []string{"0001_access", "0002_rights", "0003_connect"}
 
 func TestMigrateAppliesEachMigrationOnce(t *testing.T) {
 	conn := postgrestest.New(t).Connect(t, database.Owner)
@@ -134,11 +134,48 @@ func TestMigrateSaysWhichRoleIsMissing(t *testing.T) {
 }
 
 func TestOnlyTheOwnerMigrates(t *testing.T) {
-	db := postgrestest.New(t)
+	db := postgrestest.Migrated(t)
 	for _, role := range []string{database.Runtime, database.Command, postgrestest.Superuser} {
 		if _, err := database.Migrate(t.Context(), db.Connect(t, role)); err == nil || !strings.Contains(err.Error(), "only edity_owner migrates") {
 			t.Errorf("as %s: got %v, want a refusal", role, err)
 		}
+	}
+}
+
+// The operator that creates the database lets nobody but its owner connect.
+func TestTheMigrationsLetTheServerAndTheCommandsConnect(t *testing.T) {
+	db := postgrestest.New(t)
+	connect := func(role string) error {
+		conn, err := pgx.Connect(t.Context(), db.URL(role))
+		if err != nil {
+			return err
+		}
+		return conn.Close(t.Context())
+	}
+	roles := []string{database.Runtime, database.Command}
+	for _, role := range roles {
+		var refused *pgconn.PgError
+		if err := connect(role); !errors.As(err, &refused) || refused.Code != "42501" {
+			t.Errorf("before the migrations, as %s: got %v, want permission denied", role, err)
+		}
+	}
+	owner := db.Connect(t, database.Owner)
+
+	if _, err := database.Migrate(t.Context(), owner); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, role := range roles {
+		if err := connect(role); err != nil {
+			t.Errorf("after them, as %s: %v", role, err)
+		}
+	}
+	// Those two, and not everyone.
+	rights := list(t, owner, `SELECT format('%s %s %s', coalesce(rolname, 'PUBLIC'), privilege_type, is_grantable)
+		FROM pg_database, aclexplode(datacl) LEFT JOIN pg_roles r ON r.oid = grantee
+		WHERE datname = current_database() AND grantee <> datdba`)
+	if want := []string{"PUBLIC TEMPORARY f", "edity_command CONNECT f", "edity_runtime CONNECT f"}; !slices.Equal(rights, want) {
+		t.Errorf("the rights on the database are %q, want %q", rights, want)
 	}
 }
 
