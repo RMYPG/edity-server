@@ -142,8 +142,8 @@ func TestOnlyTheOwnerMigrates(t *testing.T) {
 	}
 }
 
-// The operator that creates the database takes from everyone the right to
-// connect, and gives it to the role of its metrics alone.
+// The operator that creates the database takes the right to connect from
+// everyone, and gives it to the role of its metrics alone.
 func TestTheMigrationsLetTheServerAndTheCommandsConnect(t *testing.T) {
 	db := postgrestest.New(t)
 	admin := db.Connect(t, postgrestest.Superuser)
