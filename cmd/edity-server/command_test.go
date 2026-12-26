@@ -36,10 +36,10 @@ func TestFromSetupToAnAnswer(t *testing.T) {
 	command := db.URL(database.Command)
 
 	if status, _, stderr := cli(t, command, "check", "-subject", "ana", "-site", "shop", "-action", "view"); status != 1 {
-		t.Errorf("check without tables exits %d, %q, want 1", status, stderr)
+		t.Errorf("check before the migrations exits %d, %q, want 1", status, stderr)
 	}
 	status, migrated, stderr := cli(t, db.URL(database.Owner), "migrate")
-	if applied, _ := migrated["applied"].([]any); status != 0 || len(applied) != 2 {
+	if applied, _ := migrated["applied"].([]any); status != 0 || len(applied) != 3 {
 		t.Fatalf("migrate: %d, %v, %q", status, migrated, stderr)
 	}
 	status, made, stderr := cli(t, command, append(setupShop, "-permissions", "view, edit")...)

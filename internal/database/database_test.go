@@ -14,7 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-var released = []string{"0001_access", "0002_rights"}
+var released = []string{"0001_access", "0002_rights", "0003_connect"}
 
 func TestMigrateAppliesEachMigrationOnce(t *testing.T) {
 	conn := postgrestest.New(t).Connect(t, database.Owner)
@@ -134,11 +134,87 @@ func TestMigrateSaysWhichRoleIsMissing(t *testing.T) {
 }
 
 func TestOnlyTheOwnerMigrates(t *testing.T) {
-	db := postgrestest.New(t)
+	db := postgrestest.Migrated(t)
 	for _, role := range []string{database.Runtime, database.Command, postgrestest.Superuser} {
 		if _, err := database.Migrate(t.Context(), db.Connect(t, role)); err == nil || !strings.Contains(err.Error(), "only edity_owner migrates") {
 			t.Errorf("as %s: got %v, want a refusal", role, err)
 		}
+	}
+}
+
+// The operator that creates the database takes the right to connect from
+// everyone, and gives it to the role of its metrics alone.
+func TestTheMigrationsLetTheServerAndTheCommandsConnect(t *testing.T) {
+	db := postgrestest.New(t)
+	admin := db.Connect(t, postgrestest.Superuser)
+	exec(t, admin, `CREATE ROLE metrics LOGIN; CREATE ROLE stranger LOGIN;
+		DO $$ BEGIN EXECUTE format('GRANT CONNECT ON DATABASE %I TO metrics', current_database()); END $$`)
+	defer exec(t, admin, "DROP OWNED BY metrics; DROP ROLE metrics, stranger")
+	mayConnect := func(when string, want map[string]bool) {
+		t.Helper()
+		for role, may := range want {
+			conn, err := pgx.Connect(t.Context(), db.URL(role))
+			if err == nil {
+				err = conn.Close(t.Context())
+			}
+			var refused *pgconn.PgError
+			if may && err != nil || !may && (!errors.As(err, &refused) || refused.Code != "42501") {
+				t.Errorf("%s, as %s: got %v, want it to connect: %v", when, role, err, may)
+			}
+		}
+	}
+	rights := func() []string {
+		return list(t, admin, `SELECT format('%s %s %s', coalesce(rolname, 'PUBLIC'), privilege_type, is_grantable)
+			FROM pg_database, aclexplode(datacl) LEFT JOIN pg_roles r ON r.oid = grantee
+			WHERE datname = current_database() AND grantee <> datdba`)
+	}
+	before := []string{"PUBLIC TEMPORARY f", "metrics CONNECT f"}
+
+	// A database of the image before the one that lets them connect.
+	files := fstest.MapFS{}
+	for _, name := range released[:2] {
+		path := "migrations/" + name + ".sql"
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[path] = &fstest.MapFile{Data: data}
+	}
+	if _, err := database.MigrateFiles(t.Context(), db.Connect(t, database.Owner), files); err != nil {
+		t.Fatal(err)
+	}
+	mayConnect("before", map[string]bool{
+		database.Owner: true, database.Runtime: false, database.Command: false, "metrics": true, "stranger": false})
+	if got := rights(); !slices.Equal(got, before) {
+		t.Errorf("before, the rights on the database are %q, want %q", got, before)
+	}
+
+	if applied, err := database.Migrate(t.Context(), db.Connect(t, database.Owner)); err != nil || !slices.Equal(applied, released[2:]) {
+		t.Fatalf("applied %q, %v, want %q", applied, err, released[2:])
+	}
+
+	mayConnect("after", map[string]bool{
+		database.Owner: true, database.Runtime: true, database.Command: true, "metrics": true, "stranger": false})
+	after := []string{before[0], "edity_command CONNECT f", "edity_runtime CONNECT f", before[1]}
+	if got := rights(); !slices.Equal(got, after) {
+		t.Errorf("after, the rights on the database are %q, want %q", got, after)
+	}
+}
+
+// PostgreSQL only warns about a right that isn't there to give, and a migration
+// recorded as applied never runs again.
+func TestMigrateFailsWhereItCantLetTheOthersConnect(t *testing.T) {
+	db := postgrestest.New(t)
+	admin := db.Connect(t, postgrestest.Superuser)
+	exec(t, admin, `DO $$ BEGIN
+		EXECUTE format('ALTER DATABASE %I OWNER TO postgres', current_database());
+		EXECUTE format('GRANT CONNECT ON DATABASE %I TO edity_owner', current_database());
+	END $$; GRANT CREATE ON SCHEMA public TO edity_owner`)
+
+	applied, err := database.Migrate(t.Context(), db.Connect(t, database.Owner))
+
+	if !slices.Equal(applied, released[:2]) || err == nil || !strings.Contains(err.Error(), "has to own the database") {
+		t.Errorf("applied %q, %v, want %q and a refusal", applied, err, released[:2])
 	}
 }
 
