@@ -76,7 +76,15 @@ func TestTheResponsesTheFileDescribesPass(t *testing.T) {
 		response response
 	}{
 		"a session": {
-			session, response{http.StatusOK, json, `{"name": "Ana", "locale": "es", "site": "edity-sandbox"}`},
+			session, response{http.StatusOK, json, `{"name": "Ana", "locale": "es", "site": "edity-sandbox", "permissions": ["view", "edit", "publish"]}`},
+		},
+		// What a newer server may add, which a client has to accept.
+		"a session with a Permission and a reason nobody knows yet": {
+			session, response{http.StatusOK, json, `{"name": "Ana", "locale": "es", "site": "edity-sandbox", "permissions": ["edit", "merge"], "reason": "too_late"}`},
+		},
+		"a refusal": {session, response{http.StatusForbidden, json, `{"reason": "paused"}`}},
+		"a refusal for a reason nobody knows yet": {
+			session, response{http.StatusForbidden, json, `{"reason": "too_late"}`},
 		},
 		"no session": {
 			request{method: http.MethodGet, target: "/_edity/api/session", signedOut: true},

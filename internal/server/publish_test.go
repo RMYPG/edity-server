@@ -15,6 +15,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/RMYPG/edity-server/internal/access"
 	"github.com/RMYPG/edity-server/internal/apitest"
@@ -60,6 +61,11 @@ type everyone struct{}
 
 func (everyone) Check(context.Context, access.Actor, access.Action, access.Target) (access.Decision, error) {
 	return access.Decision{Allowed: true}, nil
+}
+
+func (everyone) CheckAll(context.Context, access.Actor, uuid.UUID) (access.Decisions, error) {
+	yes := access.Decision{Allowed: true}
+	return access.Decisions{View: yes, Edit: yes, Publish: yes}, nil
 }
 
 // fakePublisher records what it is asked to publish, and answers as told. Like

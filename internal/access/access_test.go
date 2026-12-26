@@ -357,6 +357,15 @@ func TestWhatTheServerDoesNotKnowIsRefused(t *testing.T) {
 			t.Errorf("%s: Sites gave %+v, %v, want none", name, sites, err)
 		}
 	}
+	for name, actor := range map[string]access.Actor{
+		"an automation":              {ID: robot},
+		"an Actor with a credential": {ID: ana, CredentialID: &credential},
+	} {
+		d, err := w.CheckAll(t.Context(), actor, site)
+		if err != nil || len(d.Allowed()) > 0 || d.View.Reason != none || d.Edit.Reason != none || d.Publish.Reason != none {
+			t.Errorf("%s: CheckAll gave %+v, %v, want none", name, d, err)
+		}
+	}
 	// What it knows, it still allows.
 	w.want(ana, site, yes, yes, yes)
 	d, err := w.Check(t.Context(), person, publish, access.Changes{Site: site, Kinds: []fields.Kind{fields.Field, fields.List}})

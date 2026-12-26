@@ -6,14 +6,17 @@ import (
 	"crypto/cipher"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/RMYPG/edity-server/internal/access"
 	"github.com/RMYPG/edity-server/internal/github"
@@ -22,21 +25,27 @@ import (
 	"github.com/RMYPG/edity-server/internal/site"
 )
 
-// wantRefusal fails t unless rec is a 403 for reason.
+// wantRefusal fails t unless rec is a login's 403 for reason: words for who
+// reads the page, and the code in brackets.
 func wantRefusal(t *testing.T, rec *httptest.ResponseRecorder, reason string) {
 	t.Helper()
-	if rec.Code != http.StatusForbidden || !strings.HasSuffix(rec.Body.String(), "("+reason+")\n") {
+	if rec.Code != http.StatusForbidden || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/plain") ||
+		!regexp.MustCompile(`^[A-Z][^()]*[.] \(`+reason+`\)\n$`).MatchString(rec.Body.String()) {
 		t.Errorf("status = %d, want %d for %s: %s", rec.Code, http.StatusForbidden, reason, rec.Body)
 	}
 }
 
-// wantAnswer fails t unless rec has the status want names: a number, or a
-// reason, which is a 403 for it.
+// wantAnswer fails t unless rec is the API's answer want names: a status, or a
+// reason, which is a 403 with it in a field of its own.
 func wantAnswer(t *testing.T, what string, rec *httptest.ResponseRecorder, want string) {
 	t.Helper()
 	got := fmt.Sprint(rec.Code)
-	if _, code, ok := strings.Cut(strings.TrimSuffix(rec.Body.String(), ")\n"), " ("); ok && rec.Code == http.StatusForbidden {
-		got = code
+	if rec.Code == http.StatusForbidden && rec.Header().Get("Content-Type") == "application/json" {
+		var refusal struct{ Reason string }
+		if err := json.Unmarshal(rec.Body.Bytes(), &refusal); err != nil {
+			t.Fatal(err)
+		}
+		got = refusal.Reason
 	}
 	if got != want {
 		t.Errorf("%s: got %s, want %s: %d %s", what, got, want, rec.Code, rec.Body)
@@ -95,7 +104,11 @@ func TestEachStepTakesItsOwnPermission(t *testing.T) {
 			}
 			other := lt.browser("sandbox.example.com")
 			rec := other.logIn(ana, "/_edity/login")
-			wantAnswer(t, "a new login", rec, c.login)
+			if c.login == in {
+				wantAnswer(t, "a new login", rec, in)
+			} else {
+				wantRefusal(t, rec, c.login)
+			}
 			if told := strings.Contains(rec.Body.String(), "no Sites yet"); told != (c.login == none) {
 				t.Errorf("a new login: told they have no Sites yet = %t: %s", told, rec.Body)
 			}
@@ -105,6 +118,76 @@ func TestEachStepTakesItsOwnPermission(t *testing.T) {
 			}
 		})
 	}
+}
+
+// What the Editor learns before it starts: what they may do, and why they may
+// not publish. Whoever may not edit is refused instead.
+func TestTheSessionTellsWhatTheyMayDo(t *testing.T) {
+	const who = `"name":"Ana García","locale":"es","site":"edity-sandbox"`
+	for name, c := range map[string]struct {
+		change func(lt *loginTest)
+		status int
+		body   string
+	}{
+		"everything": {func(*loginTest) {}, 200, `{` + who + `,"permissions":["view","edit","publish"]}`},
+		"view and edit": {func(lt *loginTest) { lt.permit(access.View, access.Edit) }, 200,
+			`{` + who + `,"permissions":["view","edit"],"reason":"permission_denied"}`},
+		"edit": {func(lt *loginTest) { lt.permit(access.Edit) }, 200,
+			`{` + who + `,"permissions":["edit"],"reason":"permission_denied"}`},
+		// Their Publish would be refused, so it is not among what they may do.
+		"edit for one Organization and publish for another": {func(lt *loginTest) {
+			lt.permit(access.View, access.Edit)
+			lt.collaborate(access.View, access.Publish)
+		}, 200, `{` + who + `,"permissions":["view","edit"],"reason":"permission_denied"}`},
+		"publish for an Organization that is paused": {func(lt *loginTest) {
+			lt.permit(access.View, access.Edit)
+			lt.collaborate(access.View, access.Edit, access.Publish)
+			lt.exec("UPDATE organization SET paused_at = now() WHERE id = $1", lt.fisioindoor.OrganizationID)
+		}, 200, `{` + who + `,"permissions":["view","edit"],"reason":"paused"}`},
+		"view":             {func(lt *loginTest) { lt.permit(access.View) }, 403, `{"reason":"permission_denied"}`},
+		"view and publish": {func(lt *loginTest) { lt.permit(access.View, access.Publish) }, 403, `{"reason":"permission_denied"}`},
+		"the Site paused":  {func(lt *loginTest) { lt.exec("UPDATE site SET paused_at = now()") }, 403, `{"reason":"paused"}`},
+		"nothing":          {func(lt *loginTest) { lt.permit() }, 403, `{"reason":"no_access"}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lt := newLoginTest(t)
+			b := lt.loggedIn()
+			c.change(lt)
+
+			rec := b.session()
+
+			if rec.Code != c.status || rec.Body.String() != c.body+"\n" {
+				t.Errorf("got %d %s, want %d %s", rec.Code, rec.Body, c.status, c.body)
+			}
+			// It says what a Publish would then answer.
+			may := strings.Contains(c.body, `"publish"`)
+			if got := b.publish().Code == http.StatusAccepted; got != may {
+				t.Errorf("they published = %t, after the session told them %t", got, may)
+			}
+		})
+	}
+}
+
+// unanswered is a database that fails once it told who is asking.
+type unanswered struct{}
+
+func (unanswered) Check(context.Context, access.Actor, access.Action, access.Target) (access.Decision, error) {
+	return access.Decision{}, errors.New("the database is gone")
+}
+
+func (unanswered) CheckAll(context.Context, access.Actor, uuid.UUID) (access.Decisions, error) {
+	return access.Decisions{}, errors.New("the database is gone")
+}
+
+func TestNoAnswerAboutAccessIsNoRefusal(t *testing.T) {
+	lt := newLoginTest(t)
+	lt.deciding = unanswered{}
+	lt.start()
+	b := lt.loggedIn()
+
+	wantAnswer(t, "the Editor's start", b.session(), "503")
+	wantAnswer(t, "a Publish", b.publish(), "503")
+	wantAnswer(t, "its progress", b.progress(), "503")
 }
 
 func TestAccessThatComesBackNeedsNoNewLogin(t *testing.T) {
