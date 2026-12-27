@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"os"
 	osexec "os/exec"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -17,7 +18,12 @@ import (
 // The migrations may move to goose later, and an applied file can't change any
 // more, so each has to be one that goose runs, to the same end.
 func TestGooseMakesTheSameDatabase(t *testing.T) {
-	byGoose := postgrestest.New(t)
+	// Not Migrated, a copy, which PostgreSQL leaves a database's own settings
+	// out of.
+	ours, byGoose := postgrestest.New(t), postgrestest.New(t)
+	if _, err := database.Migrate(t.Context(), ours.Connect(t, database.Owner)); err != nil {
+		t.Fatal(err)
+	}
 	db, err := sql.Open("pgx", byGoose.URL(database.Owner))
 	if err != nil {
 		t.Fatal(err)
@@ -33,7 +39,7 @@ func TestGooseMakesTheSameDatabase(t *testing.T) {
 			"\"-- +goose StatementBegin\" and \"-- +goose StatementEnd\" around a statement with semicolons inside: %v", err)
 	}
 
-	got, want := dump(t, byGoose), dump(t, postgrestest.Migrated(t))
+	got, want := dump(t, byGoose), dump(t, ours)
 	if !strings.Contains(want, "CREATE TABLE public.site ") || !strings.Contains(want, "GRANT CONNECT ON DATABASE") {
 		t.Fatalf("the dump lacks the tables or the rights, so this compares too little:\n%s", want)
 	}
@@ -44,8 +50,12 @@ func TestGooseMakesTheSameDatabase(t *testing.T) {
 	}
 }
 
-// dump is everything in db, its own rights included, but the record of the
-// migrations that each tool keeps.
+// aTime is one with its zone, as a row that a migration adds may have by
+// default. The two databases have it from two moments.
+var aTime = regexp.MustCompile(`\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)?[+-]\d\d(:\d\d)?`)
+
+// dump is everything in db, its own rights included, but the times and the
+// record of the migrations that each tool keeps.
 func dump(t *testing.T, db *postgrestest.Database) string {
 	t.Helper()
 	var name string
@@ -60,5 +70,5 @@ func dump(t *testing.T, db *postgrestest.Database) string {
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("pg_dump: %v\n%s", err, &errs)
 	}
-	return strings.ReplaceAll(out.String(), name, "edity")
+	return aTime.ReplaceAllString(strings.ReplaceAll(out.String(), name, "edity"), "(a time)")
 }
