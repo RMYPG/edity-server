@@ -196,6 +196,29 @@ Until there are screens, the Developer manages access with these commands, as `e
 
 A migration only adds: tables, rows, nullable columns or rights. The previous image then still runs on the new tables, and refuses what it doesn't know. A migration that was applied never changes, and `migrate` refuses one that did.
 
+### Moving to goose later
+
+The migrations may move to [goose](https://github.com/pressly/goose) one day, so each file is already one that goose runs, and a test runs them all with it and compares the two databases. A file starts with `-- +goose Up`, and a statement with semicolons inside, such as a `DO` block or a function, goes between `-- +goose StatementBegin` and `-- +goose StatementEnd`. It has no `-- +goose Down`: to `edity-server migrate` these lines are comments, so it would run that part too. It doesn't heed `NO TRANSACTION` or `ENVSUB` either.
+
+To move a database, as `edity_owner`:
+
+1. Run `goose status`, which creates `goose_db_version`.
+2. Tell goose what was applied:
+
+   ```sql
+   INSERT INTO goose_db_version(version_id, is_applied, tstamp)
+   SELECT version, true, applied_at FROM schema_migration ORDER BY version;
+   ```
+
+3. From then on run only goose. `edity-server migrate` doesn't know what goose applied and would try it again.
+
+`edity-server migrate` does four things that goose v3.30.2 doesn't do by itself:
+
+- **It refuses a file that changed after it was applied,** by the digest in `schema_migration`. goose keeps only the version, and ignores the change.
+- **It checks the roles:** it runs only as `edity_owner`, and only when the other two exist. goose runs as whoever connects, who then owns the tables.
+- **It lets one run at a time,** with an advisory lock. goose's command has no lock, and its Go library has one that must be asked for (`WithSessionLocker`).
+- **It refuses a gap in the numbers.** goose accepts one.
+
 ## Content files and Prettier
 
 A Site's CI runs `prettier --check`, so a content file the server writes has to be the one Prettier would write, or the Publish fails in CI (N3). The server does not run Prettier: `internal/content/format.go` ports what Prettier 3.9 does with a JSON file under its default options. It keeps a line break after each object's opening brace, puts a List on one line when it fits in 80 columns and else an Item per line, or as many numbers per line as fit, indents by 2 spaces and ends lines with `\n`. It measures a line as Prettier does, with Prettier's `getStringWidth` and its tables of emoji and East Asian wide characters, generated into `internal/content/emoji.go`.

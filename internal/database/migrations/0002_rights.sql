@@ -1,3 +1,4 @@
+-- +goose Up
 -- The server and the Developer's commands read and write everything, except
 -- that history and the names of Sites are only ever added to. Each table is
 -- named, so that a new one has no rights until its migration gives them.
