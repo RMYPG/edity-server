@@ -2,6 +2,7 @@ package database_test
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"slices"
 	"strings"
@@ -10,137 +11,10 @@ import (
 
 	"github.com/RMYPG/edity-server/internal/database"
 	"github.com/RMYPG/edity-server/internal/postgrestest"
+	"github.com/RMYPG/migrate"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
-
-var released = []string{"0001_access", "0002_rights", "0003_connect"}
-
-func TestMigrateAppliesEachMigrationOnce(t *testing.T) {
-	conn := postgrestest.New(t).Connect(t, database.Owner)
-
-	for _, want := range [][]string{released, nil} {
-		applied, err := database.Migrate(t.Context(), conn)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !slices.Equal(applied, want) {
-			t.Errorf("applied %q, want %q", applied, want)
-		}
-	}
-}
-
-func TestMigrationsRunAtTheSameTimeWaitForEachOther(t *testing.T) {
-	db := postgrestest.New(t)
-	type result struct {
-		applied []string
-		err     error
-	}
-	results := make(chan result)
-	const runs = 8
-	for range runs {
-		conn := db.Connect(t, database.Owner)
-		go func() {
-			applied, err := database.Migrate(t.Context(), conn)
-			results <- result{applied, err}
-		}()
-	}
-
-	var applied []string
-	for range runs {
-		r := <-results
-		if r.err != nil {
-			t.Error(r.err)
-		}
-		applied = append(applied, r.applied...)
-	}
-	slices.Sort(applied)
-	if !slices.Equal(applied, released) {
-		t.Errorf("together they applied %q, want each of %q once", applied, released)
-	}
-}
-
-func TestAFailedMigrationLeavesNothingAndTheNextRunResumes(t *testing.T) {
-	conn := postgrestest.New(t).Connect(t, database.Owner)
-	files := fstest.MapFS{
-		"migrations/0001_first.sql":  {Data: []byte("CREATE TABLE first()")},
-		"migrations/0002_second.sql": {Data: []byte("CREATE TABLE second(); SELECT 1/0")},
-	}
-
-	if applied, err := database.MigrateFiles(t.Context(), conn, files); !slices.Equal(applied, []string{"0001_first"}) ||
-		err == nil || !strings.Contains(err.Error(), "0002_second") {
-		t.Errorf("applied %q and failed with %v, want 0001_first and an error naming 0002_second", applied, err)
-	}
-	files["migrations/0002_second.sql"] = &fstest.MapFile{Data: []byte("CREATE TABLE second()")}
-	if applied, err := database.MigrateFiles(t.Context(), conn, files); err != nil || !slices.Equal(applied, []string{"0002_second"}) {
-		t.Errorf("then applied %q, %v, want 0002_second", applied, err)
-	}
-}
-
-func TestMigrateRefusesAnAppliedMigrationThatChanged(t *testing.T) {
-	conn := postgrestest.New(t).Connect(t, database.Owner)
-	files := fstest.MapFS{"migrations/0001_first.sql": {Data: []byte("CREATE TABLE first()")}}
-	if _, err := database.MigrateFiles(t.Context(), conn, files); err != nil {
-		t.Fatal(err)
-	}
-
-	files["migrations/0001_first.sql"] = &fstest.MapFile{Data: []byte("CREATE TABLE other()")}
-	if _, err := database.MigrateFiles(t.Context(), conn, files); err == nil || !strings.Contains(err.Error(), "never changes") {
-		t.Errorf("got %v, want a refusal", err)
-	}
-}
-
-// An older image comes back over the tables of a newer one.
-func TestMigrateLeavesANewerDatabaseAsItIs(t *testing.T) {
-	conn := postgrestest.New(t).Connect(t, database.Owner)
-	files := fstest.MapFS{
-		"migrations/0001_first.sql":  {Data: []byte("CREATE TABLE first()")},
-		"migrations/0002_second.sql": {Data: []byte("CREATE TABLE second()")},
-	}
-	if _, err := database.MigrateFiles(t.Context(), conn, files); err != nil {
-		t.Fatal(err)
-	}
-
-	delete(files, "migrations/0002_second.sql")
-	if applied, err := database.MigrateFiles(t.Context(), conn, files); err != nil || len(applied) > 0 {
-		t.Errorf("applied %q, %v, want nothing", applied, err)
-	}
-}
-
-func TestMigrateRefusesAGapInItsFiles(t *testing.T) {
-	conn := postgrestest.New(t).Connect(t, database.Owner)
-
-	_, err := database.MigrateFiles(t.Context(), conn, fstest.MapFS{"migrations/0002_second.sql": {}})
-
-	if err == nil || !strings.Contains(err.Error(), "is not number 1") {
-		t.Errorf("got %v, want a refusal", err)
-	}
-}
-
-func TestMigrateSaysWhichRoleIsMissing(t *testing.T) {
-	db := postgrestest.New(t)
-	admin := db.Connect(t, postgrestest.Superuser)
-	exec(t, admin, "ALTER ROLE edity_command RENAME TO edity_other")
-	defer exec(t, admin, "ALTER ROLE edity_other RENAME TO edity_command")
-
-	_, err := database.Migrate(t.Context(), db.Connect(t, database.Owner))
-
-	if err == nil || !strings.Contains(err.Error(), "no role edity_command") {
-		t.Errorf("got %v, want an error naming edity_command", err)
-	}
-	if tables := tables(t, admin); len(tables) > 0 {
-		t.Errorf("it left the tables %q", tables)
-	}
-}
-
-func TestOnlyTheOwnerMigrates(t *testing.T) {
-	db := postgrestest.Migrated(t)
-	for _, role := range []string{database.Runtime, database.Command, postgrestest.Superuser} {
-		if _, err := database.Migrate(t.Context(), db.Connect(t, role)); err == nil || !strings.Contains(err.Error(), "only edity_owner migrates") {
-			t.Errorf("as %s: got %v, want a refusal", role, err)
-		}
-	}
-}
 
 // The operator that creates the database takes the right to connect from
 // everyone, and gives it to the role of its metrics alone.
@@ -172,26 +46,18 @@ func TestTheMigrationsLetTheServerAndTheCommandsConnect(t *testing.T) {
 
 	// A database of the image before the one that lets them connect.
 	files := fstest.MapFS{}
-	for _, name := range released[:2] {
-		path := "migrations/" + name + ".sql"
-		data, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		files[path] = &fstest.MapFile{Data: data}
+	all := names(t)
+	for _, name := range all[:2] {
+		files[name+".sql"] = &fstest.MapFile{Data: migration(t, name)}
 	}
-	if _, err := database.MigrateFiles(t.Context(), db.Connect(t, database.Owner), files); err != nil {
-		t.Fatal(err)
-	}
+	up(t, db, files, all[:2])
 	mayConnect("before", map[string]bool{
 		database.Owner: true, database.Runtime: false, database.Command: false, "metrics": true, "stranger": false})
 	if got := rights(); !slices.Equal(got, before) {
 		t.Errorf("before, the rights on the database are %q, want %q", got, before)
 	}
 
-	if applied, err := database.Migrate(t.Context(), db.Connect(t, database.Owner)); err != nil || !slices.Equal(applied, released[2:]) {
-		t.Fatalf("applied %q, %v, want %q", applied, err, released[2:])
-	}
+	up(t, db, database.Migrations(), all[2:])
 
 	mayConnect("after", map[string]bool{
 		database.Owner: true, database.Runtime: true, database.Command: true, "metrics": true, "stranger": false})
@@ -202,19 +68,66 @@ func TestTheMigrationsLetTheServerAndTheCommandsConnect(t *testing.T) {
 }
 
 // PostgreSQL only warns about a right that isn't there to give, and a migration
-// recorded as applied never runs again.
-func TestMigrateFailsWhereItCantLetTheOthersConnect(t *testing.T) {
+// recorded as applied never runs again. The migrate command refuses to start as
+// anyone but the database's owner, so this is what the file does by itself.
+func TestTheMigrationFailsWhereItCantLetTheOthersConnect(t *testing.T) {
 	db := postgrestest.New(t)
-	admin := db.Connect(t, postgrestest.Superuser)
-	exec(t, admin, `DO $$ BEGIN
+	exec(t, db.Connect(t, postgrestest.Superuser), `DO $$ BEGIN
 		EXECUTE format('ALTER DATABASE %I OWNER TO postgres', current_database());
 		EXECUTE format('GRANT CONNECT ON DATABASE %I TO edity_owner', current_database());
-	END $$; GRANT CREATE ON SCHEMA public TO edity_owner`)
+	END $$`)
 
-	applied, err := database.Migrate(t.Context(), db.Connect(t, database.Owner))
+	_, err := db.Connect(t, database.Owner).Exec(t.Context(), string(migration(t, "0003_connect")))
 
-	if !slices.Equal(applied, released[:2]) || err == nil || !strings.Contains(err.Error(), "has to own the database") {
-		t.Errorf("applied %q, %v, want %q and a refusal", applied, err, released[:2])
+	if err == nil || !strings.Contains(err.Error(), "has to own the database") {
+		t.Errorf("got %v, want a refusal", err)
+	}
+}
+
+// Whoever creates the database creates its roles first. If they forget one, the
+// migrations before the one that names it stay, and the next run goes on.
+func TestTheMigrationsGoOnOnceAMissingRoleExists(t *testing.T) {
+	db := postgrestest.New(t)
+	admin := db.Connect(t, postgrestest.Superuser)
+	exec(t, admin, "ALTER ROLE edity_command RENAME TO edity_other")
+	result, err := migrate.Up(t.Context(), db.Open(t, database.Owner), database.Migrations())
+	exec(t, admin, "ALTER ROLE edity_other RENAME TO edity_command")
+
+	if !slices.Equal(result.Applied, []string{"0001_access"}) || err == nil || !strings.Contains(err.Error(), `role "edity_command" does not exist`) {
+		t.Errorf("applied %q, %v, want 0001_access and an error naming edity_command", result.Applied, err)
+	}
+	up(t, db, database.Migrations(), names(t)[1:])
+}
+
+// names are those of the migrations, in order.
+func names(t *testing.T) []string {
+	t.Helper()
+	files, err := fs.Glob(database.Migrations(), "*.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, file := range files {
+		files[i] = strings.TrimSuffix(file, ".sql")
+	}
+	return files
+}
+
+// migration is the SQL of the one with this name.
+func migration(t *testing.T, name string) []byte {
+	t.Helper()
+	data, err := fs.ReadFile(database.Migrations(), name+".sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+// up brings db up to date with files, which has to apply want.
+func up(t *testing.T, db *postgrestest.Database, files fs.FS, want []string) {
+	t.Helper()
+	result, err := migrate.Up(t.Context(), db.Open(t, database.Owner), files)
+	if err != nil || !slices.Equal(result.Applied, want) {
+		t.Fatalf("applied %q, %v, want %q", result.Applied, err, want)
 	}
 }
 
@@ -225,7 +138,9 @@ func TestTheServerAndTheCommandsCanOnlyAddToHistoryAndNames(t *testing.T) {
 	conn := db.Connect(t, database.Owner)
 	const all, add, none = "SELECT INSERT UPDATE DELETE", "SELECT INSERT", ""
 	want := map[string]string{
-		"access_event": add, "site_slug": add, "schema_migration": none,
+		"access_event": add, "site_slug": add,
+		// What was applied, which only the migrations read and write.
+		"goose_db_version": none, "migration_digest": none,
 		"permission": all, "actor_kind": all, "actor": all, "person": all, "identity_account": all, "organization": all,
 		"member": all, "site": all, "site_organization": all, "permission_cap": all, "site_access": all,
 		"grant_permission": all, "organization_access": all, "organization_grant_permission": all, "publication": all,
@@ -253,6 +168,10 @@ func TestTheServerAndTheCommandsCanOnlyAddToHistoryAndNames(t *testing.T) {
 		for _, statement := range []string{
 			"UPDATE access_event SET reason = NULL", "DELETE FROM access_event", "TRUNCATE access_event",
 			"UPDATE site_slug SET slug = 'x'", "DELETE FROM site_slug",
+			"SELECT FROM goose_db_version", "INSERT INTO goose_db_version(version_id, is_applied) VALUES (4, true)",
+			"UPDATE goose_db_version SET version_id = 4", "DELETE FROM goose_db_version",
+			"SELECT FROM migration_digest", "INSERT INTO migration_digest VALUES (4, 'x')",
+			"UPDATE migration_digest SET sha256 = 'x'", "DELETE FROM migration_digest",
 		} {
 			var refused *pgconn.PgError
 			if _, err := db.Connect(t, role).Exec(t.Context(), statement); !errors.As(err, &refused) || refused.Code != "42501" {
@@ -282,7 +201,7 @@ func blocks(t *testing.T) (first, invitations, later string) {
 
 func TestTheMigrationsMakeTheApprovedTables(t *testing.T) {
 	migrated := postgrestest.Migrated(t).Connect(t, database.Owner)
-	exec(t, migrated, "DROP TABLE schema_migration")
+	exec(t, migrated, "DROP TABLE goose_db_version, migration_digest")
 	approved := postgrestest.New(t).Connect(t, database.Owner)
 	first, _, _ := blocks(t)
 	exec(t, approved, first)

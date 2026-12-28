@@ -1,0 +1,34 @@
+name: Migrations
+
+on:
+  pull_request:
+    # "edited" also says that the pull request now goes to another branch, which
+    # this compares with. A workflow of its own, so that nothing else runs then.
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  migrations:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      # The pull request merged into its base, and that base.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      # The version that go.mod names.
+      - uses: RMYPG/migrate@8ee619c1d84b9d708478f43c00026af51e9d9776 # v0.1.0
+        with:
+          directory: internal/database/migrations
+          owner: edity_owner
+          roles: edity_runtime edity_command
