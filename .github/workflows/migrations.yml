@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
 
       # The version that go.mod names.
-      - uses: RMYPG/migrate@8ee619c1d84b9d708478f43c00026af51e9d9776 # v0.1.0
+      - uses: RMYPG/migrate@077f899b7cb751c669aeff4118eb6649d067dedd # v0.2.1
         with:
           directory: internal/database/migrations
           owner: edity_owner
