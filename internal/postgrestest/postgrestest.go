@@ -13,6 +13,7 @@ package postgrestest
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -27,7 +28,9 @@ import (
 	"time"
 
 	"github.com/RMYPG/edity-server/internal/database"
+	"github.com/RMYPG/migrate"
 	"github.com/jackc/pgx/v5"
+	_ "github.com/jackc/pgx/v5/stdlib" // The driver that migrate.Up runs on.
 )
 
 // Superuser is the role initdb makes. No role of Edity's is one, so a test
@@ -101,6 +104,17 @@ func (s *server) createDatabase(name, template string) error {
 
 func quoted(name string) string { return pgx.Identifier{name}.Sanitize() }
 
+// Open is Connect for what takes a *sql.DB, as migrate.Up does.
+func (db *Database) Open(t testing.TB, role string) *sql.DB {
+	t.Helper()
+	conns, err := sql.Open("pgx", db.URL(role))
+	if err != nil {
+		t.Fatalf("connecting as %s: %v", role, err)
+	}
+	t.Cleanup(func() { _ = conns.Close() })
+	return conns
+}
+
 // URL is the address of the database for role, as EDITY_DATABASE_URL holds it.
 func (db *Database) URL(role string) string { return db.server.url(role, db.name) }
 
@@ -137,12 +151,12 @@ func (s *server) migrate() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), startTimeout)
 	defer cancel()
-	conn, err := pgx.Connect(ctx, s.url(database.Owner, migrated))
+	db, err := sql.Open("pgx", s.url(database.Owner, migrated))
 	if err != nil {
 		return err
 	}
-	_, err = database.Migrate(ctx, conn)
-	return errors.Join(err, conn.Close(ctx))
+	_, err = migrate.Up(ctx, db, database.Migrations())
+	return errors.Join(err, db.Close())
 }
 
 // started starts PostgreSQL once in the life of the test process.

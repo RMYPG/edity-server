@@ -9,6 +9,7 @@ import (
 
 	"github.com/RMYPG/edity-server/internal/database"
 	"github.com/RMYPG/edity-server/internal/postgrestest"
+	"github.com/RMYPG/migrate"
 )
 
 // cli runs a command against a database, as role, and returns what it answered.
@@ -38,9 +39,8 @@ func TestFromSetupToAnAnswer(t *testing.T) {
 	if status, _, stderr := cli(t, command, "check", "-subject", "ana", "-site", "shop", "-action", "view"); status != 1 {
 		t.Errorf("check before the migrations exits %d, %q, want 1", status, stderr)
 	}
-	status, migrated, stderr := cli(t, db.URL(database.Owner), "migrate")
-	if applied, _ := migrated["applied"].([]any); status != 0 || len(applied) != 3 {
-		t.Fatalf("migrate: %d, %v, %q", status, migrated, stderr)
+	if _, err := migrate.Up(t.Context(), db.Open(t, database.Owner), database.Migrations()); err != nil {
+		t.Fatal(err)
 	}
 	status, made, stderr := cli(t, command, append(setupShop, "-permissions", "view, edit")...)
 	if status != 0 {
@@ -72,14 +72,13 @@ func TestACommandSaysWhatIsWrong(t *testing.T) {
 	}{
 		"an unknown command":   {address, []string{"serve"}, 2, `no command "serve"`},
 		"an unknown flag":      {address, []string{"check", "-user", "ana"}, 2, "-user"},
-		"an argument":          {address, []string{"migrate", "now"}, 2, `"now" is not a flag`},
-		"no database":          {"", []string{"migrate"}, 1, "EDITY_DATABASE_URL: not set"},
+		"an argument":          {address, []string{"check", "now"}, 2, `"now" is not a flag`},
+		"no database":          {"", []string{"check", "-subject", "ana", "-site", "shop", "-action", "view"}, 1, "EDITY_DATABASE_URL: not set"},
 		"no answer":            {"postgres://edity_command@/edity?host=/nowhere", []string{"check", "-subject", "ana", "-site", "shop", "-action", "view"}, 1, "looking for the Person"},
 		"an unknown Person":    {address, []string{"check", "-subject", "luis", "-site", "shop", "-action", "view"}, 1, "no Person has this account"},
 		"an unknown Site":      {address, []string{"check", "-subject", "ana", "-site", "bakery", "-action", "view"}, 1, "no Site has this address name"},
 		"Permissions left out": {address, setupShop, 1, "-permissions is required"},
 		"no reason":            {address, []string{"setup", "-permissions", "none"}, 1, "a reason is required"},
-		"the wrong role":       {address, []string{"migrate"}, 1, "only edity_owner migrates"},
 	} {
 		status, answer, stderr := cli(t, c.address, c.args...)
 		if status != c.status || answer != nil || !strings.Contains(stderr, c.want) {

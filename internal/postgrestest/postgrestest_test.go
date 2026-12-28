@@ -5,6 +5,7 @@ import (
 
 	"github.com/RMYPG/edity-server/internal/database"
 	"github.com/RMYPG/edity-server/internal/postgrestest"
+	"github.com/RMYPG/migrate"
 )
 
 func TestTheDatabaseIsPostgreSQL18(t *testing.T) {
@@ -51,10 +52,11 @@ func TestNoRoleHasMoreRightsThanThePlatformGivesIt(t *testing.T) {
 // PostgreSQL leaves a database's own rights out of its copies.
 func TestAMigratedDatabaseHasTheRightsTheMigrationsGive(t *testing.T) {
 	const rights = "SELECT datacl::text FROM pg_database WHERE datname = current_database()"
-	made := postgrestest.New(t).Connect(t, database.Owner)
-	if _, err := database.Migrate(t.Context(), made); err != nil {
+	db := postgrestest.New(t)
+	if _, err := migrate.Up(t.Context(), db.Open(t, database.Owner), database.Migrations()); err != nil {
 		t.Fatal(err)
 	}
+	made := db.Connect(t, database.Owner)
 	var want, got string
 	if err := made.QueryRow(t.Context(), rights).Scan(&want); err != nil {
 		t.Fatal(err)
