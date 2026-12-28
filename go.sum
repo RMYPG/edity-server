@@ -1,7 +1,7 @@
 github.com/RMYPG/edity/contracts v0.1.0 h1:3ki5KiWOdDeBbq7Ejg1J4NJYrHAN2HkVz3kANHSlF5I=
 github.com/RMYPG/edity/contracts v0.1.0/go.mod h1:lk3Zchi9Jp070X0IXVhBEXgvsl+zSS7ebyAnNXKzHJw=
-github.com/RMYPG/migrate v0.1.0 h1:Sdh62i8oPINYuEqjxI5Z28UV9voqO1pe1SFerb9UoE4=
-github.com/RMYPG/migrate v0.1.0/go.mod h1:aLBJQXR8EImTOe1Vmesc+ZGlgE1+ELv2Szr9u4BnIoI=
+github.com/RMYPG/migrate v0.2.1 h1:D1BkRF17RW6hPUC8Q4I9foFJT5K2uUdnK7DTiu2UD9Q=
+github.com/RMYPG/migrate v0.2.1/go.mod h1:aLBJQXR8EImTOe1Vmesc+ZGlgE1+ELv2Szr9u4BnIoI=
 github.com/bahlo/generic-list-go v0.2.0 h1:5sz/EEAK+ls5wF+NeqDpk5+iNdMDXrh3z3nPnH1Wvgk=
 github.com/bahlo/generic-list-go v0.2.0/go.mod h1:2KvAjgMlE5NNynlg/5iLrrCCZ2+5xWbdbCW3pNTGyYg=
 github.com/basgys/goxml2json v1.1.1-0.20231018121955-e66ee54ceaad h1:3swAvbzgfaI6nKuDDU7BiKfZRdF+h2ZwKgMHd8Ha4t8=
