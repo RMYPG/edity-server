@@ -84,6 +84,20 @@ jobs:
             --header 'Host: unknown.example.com' http://localhost:8080/_edity/api/session)
           test "$status" = 404
 
+      # The platform runs /migrate from this image before the server.
+      - name: Check the migrations in the image
+        run: |
+          set -euo pipefail
+          image=edity-server:ci # The one this job built.
+          docker run --rm --entrypoint /migrate "$image" -help
+          container=$(docker create "$image")
+          docker cp "$container:/migrations" "$RUNNER_TEMP/migrations"
+          docker rm "$container"
+          ls -l "$RUNNER_TEMP/migrations"
+          # Those of this commit, and nothing else.
+          diff --recursive internal/database/migrations "$RUNNER_TEMP/migrations"
+          test -z "$(find "$RUNNER_TEMP/migrations" -mindepth 1 ! -name '[0-9]*.sql')"
+
   publish:
     needs: image
     if: github.event_name == 'push'
