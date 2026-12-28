@@ -24,7 +24,7 @@ mise run ci
 
 Tests that need a database run on a real PostgreSQL, which mise installs too: each package's tests start their own, on a Unix socket in a temporary directory, and it stops with them. It needs no Docker and refuses to run as root.
 
-`mise run dev` starts the server on `localhost:8080` with the `dev` secrets of the `edity` Infisical project, which it reads as your own Infisical user: log in once with `infisical login`. It serves the Sites in [`sites.dev.json`](sites.dev.json), where `edity-sandbox` answers on `localhost`. It listens on loopback only. Until those secrets hold Zitadel's values, the placeholders in `mise.toml` let it start, and `/_edity/login` answers 503. Until they hold `EDITY_ZITADEL_ORGANIZATION_ID` and `EDITY_DATABASE_URL` as well, nobody can log in. That database needs its tables and a Site whose address name is `edity-sandbox` (see [Who may do what](#who-may-do-what)). Until they hold an `EDITY_SESSION_KEY`, the key is a new random one on each run, so sessions end when the server restarts. The rollout status service answers only inside the cluster, so `EDITY_SITE_STATUS_URL` is a placeholder in `mise.toml` too, and the progress of a released Publish answers 503.
+`mise run dev` starts the server on `localhost:8080` with the `dev` secrets of the `edity` Infisical project, which it reads as your own Infisical user: log in once with `infisical login`. It serves the Sites in [`sites.dev.json`](sites.dev.json), where `edity-sandbox` answers on `localhost`. It listens on loopback only. Until those secrets hold Zitadel's values, the placeholders in `mise.toml` let it start, and `/_edity/login` answers 503. Until they hold `EDITY_ZITADEL_ORGANIZATION_ID` and `EDITY_DATABASE_URL` as well, nobody can log in. That database needs its tables (see [Migrations](#migrations)) and a Site whose address name is `edity-sandbox` (see [Who may do what](#who-may-do-what)). Until they hold an `EDITY_SESSION_KEY`, the key is a new random one on each run, so sessions end when the server restarts. The rollout status service answers only inside the cluster, so `EDITY_SITE_STATUS_URL` is a placeholder in `mise.toml` too, and the progress of a released Publish answers 503.
 
 `mise run check:sandbox` publishes on `RMYPG/edity-sandbox` for real, with the same secrets: it changes a Field, waits for the Release, and puts it back, so it makes two commits on the sandbox's `main` and two Releases. It also checks that a Conflict and a broken Limit commit nothing. It takes as long as two runs of the sandbox's CI, and is not part of `mise run ci`.
 
@@ -161,9 +161,8 @@ A client accepts reasons it doesn't know, since a newer server may add some.
 
 `GET /_edity/api/session` answers 200 only to someone who may edit, with their `permissions` now and, when they may not publish, the `reason`. So the Editor tells whoever may edit but not publish before they start. `publish` is among them only if they could publish what they edit: someone who holds `edit` for one Organization and `publish` for another can't. Whoever may view the Site but not edit it gets a 403 like any other refusal, `permission_denied`: the Editor has nothing to offer them, and an earlier Editor, which doesn't read `permissions`, then doesn't open for them either. This route's 403 has the Client's `locale` besides the reason, since the Editor has no session to take its language from.
 
-The commands are subcommands of the same binary, each in a file of its own in `cmd/edity-server`. They read `EDITY_DATABASE_URL`, a `postgres://` URL with the role to connect as. It needs `sslmode=verify-full`, unless the database is on the same machine. All but `migrate` and `who` read `EDITY_ZITADEL_ISSUER` too: an account is an issuer and a subject. Each prints its answer as JSON, and `-h` lists its flags.
+The commands are subcommands of the same binary, each in a file of its own in `cmd/edity-server`. They read `EDITY_DATABASE_URL`, a `postgres://` URL with the role to connect as. It needs `sslmode=verify-full`, unless the database is on the same machine. All but `who` read `EDITY_ZITADEL_ISSUER` too: an account is an issuer and a subject. Each prints its answer as JSON, and `-h` lists its flags.
 
-- `edity-server migrate`, as `edity_owner`, brings the tables up to date with `internal/database/migrations`. It can run twice at once, and with nothing to do. Whoever creates the database creates three roles first, `edity_owner`, which owns it, `edity_runtime` and `edity_command`, and the migrations give the last two their rights: the server and the commands can connect, and add to the history and to the names of Sites, but never change them. Where CloudNativePG 1.31 or later created the database, no other role can connect but a superuser and the role of the operator's own metrics, which needs that right too. The right to connect belongs to the database and not to its tables, so a plain `pg_dump` of the tables leaves it out: whoever loads one into a new database grants it again.
 - `edity-server setup`, as `edity_command`, creates an Organization with its first Administrator, its Site and their Grant, or nothing at all. It starts with the Developer's own Person, who the history says did it, and asks for a reason.
 - `edity-server check`, as `edity_command`, tells whether a Person may `view`, `edit` or `publish` on a Site. It exits with 0 for a no as well, and with 1 when there is no answer.
 - `edity-server who`, as `edity_command`, tells who made a Publish's commit (see [Who published](#who-published)).
@@ -194,30 +193,33 @@ Until there are screens, the Developer manages access with these commands, as `e
 - `erase` can't be undone. Delete the Person's account in Zitadel first: whoever signs in with it later is someone new to Edity, without access.
 - After restoring the database, nothing in it tells what changed since the backup: access removed since then is back, and a pause made since then is gone. Before the server starts, run `pause -all-organizations`, whose answer lists the Organizations it paused and not those that were paused already. A pause doesn't stop viewing, so also before the server starts, repeat the removals, the erasures and the pauses of Sites you know of. Then `resume` each Organization once its Administrator has confirmed what `show -organization` lists, but not one you had paused for another reason.
 
-A migration only adds: tables, rows, nullable columns or rights. The previous image then still runs on the new tables, and refuses what it doesn't know. A migration that was applied never changes, and `migrate` refuses one that did.
+## Migrations
 
-### Moving to goose later
+The tables of the database are SQL files in `internal/database/migrations`. [`RMYPG/migrate`](https://github.com/RMYPG/migrate) applies those the database doesn't have yet, in order, each in a transaction of its own. `go.mod` names its version, and the tests make their databases with the same one. The check of a pull request, in `.github/workflows/migrations.yml`, names it by its commit, so a new version goes in both. The image has it as `/migrate`, with the files of the same commit in `/migrations`, for the platform to run as `edity_owner` before a new version of the server starts. It reads the database's address from `DATABASE_URL`, not `EDITY_DATABASE_URL`. On a database of your own:
 
-The migrations may move to [goose](https://github.com/pressly/goose) one day, so each file is already one that goose runs, and a test runs them all with it and compares the two databases. A file starts with `-- +goose Up`, and a statement with semicolons inside, such as a `DO` block or a function, goes between `-- +goose StatementBegin` and `-- +goose StatementEnd`. It has no `-- +goose Down`: to `edity-server migrate` these lines are comments, so it would run that part too. It doesn't heed `NO TRANSACTION` or `ENVSUB` either.
+```bash
+DATABASE_URL='postgres://edity_owner@localhost/edity' mise exec -- go tool migrate -dir internal/database/migrations
+```
 
-To move a database, as `edity_owner`:
+It can run twice at once, and with nothing to do. It refuses to run as anyone but the database's owner, and when an applied file has changed since. A statement gives up after 5 seconds of waiting for a lock (`-lock-timeout`) or 5 minutes of work (`-statement-timeout`): its file is then rolled back, and can run again. An older image leaves a newer database as it is. What was applied is in `goose_db_version` and `migration_digest`, which neither the server nor the commands can read or change.
 
-1. Run `goose status`, which creates `goose_db_version`.
-2. Tell goose what was applied:
+Whoever creates the database creates three roles first: `edity_owner`, which owns it, `edity_runtime`, which the server connects as, and `edity_command`, for the commands. If one is missing, the run stops at the first file that names it, and goes on from there once the role exists. The migrations give the last two their rights: the server and the commands can connect, and add to the history and to the names of Sites, but never change them. Where CloudNativePG 1.31 or later created the database, no other role can connect but a superuser and the role of the operator's own metrics, which needs that right too. The right to connect belongs to the database and not to its tables, so a plain `pg_dump` of the tables leaves it out: whoever loads one into a new database grants it again.
 
-   ```sql
-   INSERT INTO goose_db_version(version_id, is_applied, tstamp)
-   SELECT version, true, applied_at FROM schema_migration ORDER BY version;
-   ```
+To add a migration:
 
-3. From then on run only goose. `edity-server migrate` doesn't know what goose applied and would try it again.
+1. Add the file with the next number, `0004_<name>.sql`. Its first line is `-- +goose Up`, and a statement with semicolons inside, such as a `DO` block or a function, goes between `-- +goose StatementBegin` and `-- +goose StatementEnd`.
+2. Only add: tables, rows, nullable columns or rights. The previous image then still runs on the new tables, and refuses what it doesn't know. To take something back, write another migration.
+3. Give `edity_runtime` and `edity_command` their rights on a new table in the same file, and list them in `internal/database/database_test.go`, which fails for a table without them. The same tests compare the tables with the approved ones, `internal/database/testdata/tables.sql`, a copy of the `edity` repository's.
+4. Add a test with rows like the real ones if the migration changes rows: neither the check nor the other tests have any.
 
-`edity-server migrate` does four things that goose v3.30.2 doesn't do by itself:
+A migration never changes once it is on `main`, not even its comments. The `Migrations` workflow checks each pull request against the branch it goes to, and refuses:
 
-- **It refuses a file that changed after it was applied,** by the digest in `schema_migration`. goose keeps only the version, and ignores the change.
-- **It checks the roles:** it runs only as `edity_owner`, and only when the other two exist. goose runs as whoever connects, who then owns the tables.
-- **It lets one run at a time,** with an advisory lock. goose's command has no lock, and its Go library has one that must be asked for (`WithSessionLocker`).
-- **It refuses a gap in the numbers.** goose accepts one.
+- a released file that was changed, renamed or deleted;
+- a gap in the numbers, or one used twice, a name of another form, a `Down` part, and a file that ends its own transaction;
+- SQL that stops or breaks the server that is still running, such as dropping a column or a plain index on a table in use. When it is safe, say why above the statement, and then `-- squawk-ignore <rule>`;
+- files that don't run on PostgreSQL 18 as `edity_owner`, first the released ones and then the new ones.
+
+It doesn't notice a `DELETE` or `UPDATE` without `WHERE`, a right given to `PUBLIC`, or a `SECURITY DEFINER` function, nor a change to the workflow itself: look for those in the review.
 
 ## Content files and Prettier
 
@@ -280,7 +282,7 @@ Sites built with an older Editor keep calling the server, so a change to the fil
 
 ## Image
 
-CI builds a static binary on `gcr.io/distroless/static-debian13:nonroot` and starts it before anything is pushed. Pushes to `main` push it to `ghcr.io/rmypg/edity-server`, tagged `sha-<commit>` and `development`. When pushes to `main` arrive faster than CI runs, the commits in between are skipped, and `development` always ends on the latest one. It listens on port 8080 and runs as a non-root user.
+CI builds a static binary on `gcr.io/distroless/static-debian13:nonroot` and starts it before anything is pushed. Pushes to `main` push it to `ghcr.io/rmypg/edity-server`, tagged `sha-<commit>` and `development`. When pushes to `main` arrive faster than CI runs, the commits in between are skipped, and `development` always ends on the latest one. It listens on port 8080 and runs as a non-root user. It also holds `/migrate` and the SQL files (see [Migrations](#migrations)), which CI compares with those of the commit.
 
 ## License
 
