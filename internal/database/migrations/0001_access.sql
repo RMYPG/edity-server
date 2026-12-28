@@ -1,3 +1,4 @@
+-- +goose Up
 CREATE TABLE permission(
  name text PRIMARY KEY CHECK(name<>'')
 );
