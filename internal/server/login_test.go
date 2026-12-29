@@ -837,13 +837,19 @@ func TestLogoutClearsTheCookiesWithoutASessionToo(t *testing.T) {
 	}
 }
 
+// navigatedTo tells whether the browser arrives at op, perhaps from Zitadel,
+// rather than a page of the Site calling it.
+func navigatedTo(op apitest.Operation) bool {
+	return op.ID == "finishLogin" || op.ID == "continueFromHere"
+}
+
 func TestEveryAPICallFromAnotherOriginIsRejected(t *testing.T) {
 	foreign := []string{
 		"https://evil.example.com", "null", "https://fisioindoor.example.com", "http://sandbox.example.com",
 		"https://sandbox.example.com:8443",
 	}
 	for _, op := range apitest.Operations(t) {
-		if !strings.HasPrefix(op.Path, "/_edity/api/") || op.ID == "finishLogin" {
+		if !strings.HasPrefix(op.Path, "/_edity/api/") || navigatedTo(op) {
 			continue
 		}
 		t.Run(op.ID, func(t *testing.T) {
@@ -870,7 +876,7 @@ func TestEveryAPICallFromAnotherOriginIsRejected(t *testing.T) {
 // page it comes from.
 func TestAGetFromAnotherOriginIsRejectedEvenWithoutAnOrigin(t *testing.T) {
 	for _, op := range apitest.Operations(t) {
-		if op.Method != http.MethodGet || !strings.HasPrefix(op.Path, "/_edity/api/") || op.ID == "finishLogin" {
+		if op.Method != http.MethodGet || !strings.HasPrefix(op.Path, "/_edity/api/") || navigatedTo(op) {
 			continue
 		}
 		t.Run(op.ID, func(t *testing.T) {
@@ -933,25 +939,45 @@ func TestTheSessionRouteAnswersTheSitesOwnPage(t *testing.T) {
 	}
 }
 
+// returns are what a login can be asked to return to, and where it does.
+var returns = map[string]string{
+	"":                       "/",
+	"/":                      "/",
+	"/precios":               "/precios",
+	"/precios/?plan=2":       "/precios/?plan=2",
+	"//other.example/":       "/",
+	"///other.example/":      "/",
+	"https://other.example/": "/",
+	"/\\other.example":       "/",
+	"\\\\other.example":      "/",
+	"/\t/other.example":      "/",
+	"javascript:alert(1)":    "/",
+	"precios":                "/",
+	// Longer than the login's cookie can carry.
+	"/" + strings.Repeat("a", 4096): "/",
+	// As long as it can carry, of what a JSON string makes longest.
+	"/?q=" + strings.Repeat("&", 1020): "/?q=" + strings.Repeat("&", 1020),
+	// None of these is a page, and some would start a login again.
+	"/_edity/login":                 "/",
+	"/_edity/login?return=/precios": "/",
+	"/_edity/api/continue":          "/",
+	"/_edity":                       "/",
+	"/%5Fedity/login":               "/",
+	"/precios/../_edity/login":      "/",
+	"/precios/%2e%2e/_edity/login":  "/",
+	// http.Redirect would go up from within the fragment, and browsers would
+	// go up from the second slash.
+	"/precios#/../../_edity/login": "/",
+	"/_edity//../login":            "/",
+	"/precios/..":                  "/",
+	"/precios#plan..2":             "/precios#plan..2",
+	"/_edityfoo":                   "/_edityfoo",
+	"/precios?from=/_edity/login":  "/precios?from=/_edity/login",
+	`/"><script>alert(1)</script>`: `/"><script>alert(1)</script>`,
+}
+
 func TestALoginReturnsOnlyToAPathOnTheSite(t *testing.T) {
-	for value, want := range map[string]string{
-		"":                       "/",
-		"/":                      "/",
-		"/precios":               "/precios",
-		"/precios/?plan=2":       "/precios/?plan=2",
-		"//other.example/":       "/",
-		"///other.example/":      "/",
-		"https://other.example/": "/",
-		"/\\other.example":       "/",
-		"\\\\other.example":      "/",
-		"/\t/other.example":      "/",
-		"javascript:alert(1)":    "/",
-		"precios":                "/",
-		// Longer than the login's cookie can carry.
-		"/" + strings.Repeat("a", 4096): "/",
-		// As long as it can carry, of what a JSON string makes longest.
-		"/?q=" + strings.Repeat("&", 1020): "/?q=" + strings.Repeat("&", 1020),
-	} {
+	for value, want := range returns {
 		lt := newLoginTest(t)
 		rec := lt.browser("sandbox.example.com").logIn(ana, "/_edity/login?return="+url.QueryEscape(value))
 
