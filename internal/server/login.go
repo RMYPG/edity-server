@@ -16,7 +16,8 @@ type Login interface {
 	// in.
 	Start(w http.ResponseWriter, r *http.Request, s site.Site) (string, error)
 	// Finish ends a login on s, sets the session's cookies and returns where
-	// on the Site to send the browser back to.
+	// on the Site to send the browser back to. With an error it returns that
+	// too when it knows it, and otherwise nothing.
 	Finish(w http.ResponseWriter, r *http.Request, s site.Site) (string, error)
 	// Logout clears the session's cookies.
 	Logout(w http.ResponseWriter, r *http.Request)
@@ -33,13 +34,22 @@ func (h *loginHandler) start(w http.ResponseWriter, r *http.Request) {
 	s, _ := site.FromContext(r.Context())
 	to, err := h.login.Start(w, r, s)
 	if err != nil {
-		h.unavailable(w, r, s, err)
+		h.unavailable(w, r, s, r.URL.Query().Get("return"), err)
 		return
 	}
 	http.Redirect(w, r, to, http.StatusFound) //nolint:gosec // Zitadel's own login, from its discovery document.
 }
 
-// finish answers GET /_edity/api/auth/callback.
+// page answers GET /_edity/api/continue. It reads nothing of the request but
+// the path to go back to, and says nothing about the session, so it may be
+// asked for from any site.
+func (h *loginHandler) page(w http.ResponseWriter, r *http.Request) {
+	writePage(w, http.StatusOK, r.URL.Query().Get("return"), nil)
+}
+
+// finish answers GET /_edity/api/auth/callback. A login that didn't work out
+// gets the page to continue from too: whoever comes back to a login that was
+// already finished may well have a session.
 func (h *loginHandler) finish(w http.ResponseWriter, r *http.Request) {
 	s, _ := site.FromContext(r.Context())
 	to, err := h.login.Finish(w, r, s)
@@ -49,17 +59,24 @@ func (h *loginHandler) finish(w http.ResponseWriter, r *http.Request) {
 		h.refused(r, s, err)
 		message := refusals[refused.Reason]
 		if refused.NoSites {
-			message = "You have no Sites yet."
+			message = words{"Todavía no tienes ninguna web.", "You have no Sites yet."}
 		}
-		http.Error(w, message+" ("+string(refused.Reason)+")", http.StatusForbidden)
+		code := " (" + string(refused.Reason) + ")"
+		writePage(w, http.StatusForbidden, to, &words{message.ES + code, message.EN + code})
 	case errors.Is(err, login.ErrUnfitName):
 		h.refused(r, s, err)
-		http.Error(w, "Your account has no name that can be shown to other people: the Developer has to fix it.", http.StatusForbidden)
+		writePage(w, http.StatusForbidden, to, &words{
+			"Tu cuenta no tiene un nombre que se pueda mostrar a otras personas: tiene que arreglarlo quien mantiene tu web.",
+			"Your account has no name that can be shown to other people: the Developer has to fix it.",
+		})
 	case errors.Is(err, login.ErrNotALogin):
 		h.refused(r, s, err)
-		http.Error(w, "Not the end of a login this browser started: log in again.", http.StatusBadRequest)
+		writePage(w, http.StatusBadRequest, to, &words{
+			"Este inicio de sesión ya no sirve: ha caducado, se canceló o ya se había usado.",
+			"This sign-in no longer works: it expired, was cancelled or had already been used.",
+		})
 	case err != nil:
-		h.unavailable(w, r, s, err)
+		h.unavailable(w, r, s, to, err)
 	default:
 		http.Redirect(w, r, to, http.StatusSeeOther) //nolint:gosec // login.Zitadel only returns a path on the Site.
 	}
@@ -79,12 +96,15 @@ func (h *loginHandler) logout(w http.ResponseWriter, r *http.Request) {
 // refusals say each Reason a login is refused for in words, since the answer is
 // a page that whoever logged in reads. The code after them is for the Developer
 // they tell.
-var refusals = map[access.Reason]string{
-	access.PermissionDenied: "You have access to this Site, but not to view it.",
-	access.Expired:          "Your access to this Site has ended.",
-	access.NoAccess:         "You have no access to this Site.",
-	login.WrongAccount:      "This account is not one of Edity's: log in with another.",
-	login.EmailUnverified:   "Your email address is not confirmed yet. Confirm it, then log in again.",
+var refusals = map[access.Reason]words{
+	access.PermissionDenied: {"Tienes acceso a esta web, pero no para verla.", "You have access to this Site, but not to view it."},
+	access.Expired:          {"Tu acceso a esta web ha terminado.", "Your access to this Site has ended."},
+	access.NoAccess:         {"No tienes acceso a esta web.", "You have no access to this Site."},
+	login.WrongAccount:      {"Esta cuenta no es de Edity: entra con otra.", "This account is not one of Edity's: log in with another."},
+	login.EmailUnverified: {
+		"Tu dirección de correo aún no está confirmada. Confírmala y vuelve a entrar.",
+		"Your email address is not confirmed yet. Confirm it, then log in again.",
+	},
 }
 
 // session answers GET /_edity/api/session. The Editor asks before it starts, so
@@ -132,8 +152,11 @@ func (h *loginHandler) refused(r *http.Request, s site.Site, err error) {
 }
 
 // unavailable answers a login that Zitadel or the database could not take
-// further for now.
-func (h *loginHandler) unavailable(w http.ResponseWriter, r *http.Request, s site.Site, err error) {
+// further for now, with the page to continue from to back.
+func (h *loginHandler) unavailable(w http.ResponseWriter, r *http.Request, s site.Site, back string, err error) {
 	h.logger.LogAttrs(r.Context(), slog.LevelError, "login failed", slog.String("site", s.ID), slog.String("error", err.Error()))
-	http.Error(w, "The login can't go on for now: log in again later.", http.StatusServiceUnavailable)
+	writePage(w, http.StatusServiceUnavailable, back, &words{
+		"Ahora mismo no se puede iniciar sesión. Vuelve a intentarlo dentro de un rato.",
+		"The login can't go on for now: log in again later.",
+	})
 }

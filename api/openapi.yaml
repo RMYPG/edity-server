@@ -32,8 +32,9 @@ info:
     - `edity=1`, the marker. It is scoped to `/` and readable by the page,
       whose inline check loads the Editor only when it is there (A4).
 
-    The routes under `/_edity/api/` other than the login callback refuse a
-    request from another origin (A4). A Site's own origins are
+    The routes under `/_edity/api/` refuse a request from another origin (A4),
+    but for the two the browser navigates to: the login callback and the page
+    to continue from. A Site's own origins are
     `https://<hostname>`, on the port the request came to, for each of its
     hostnames, and `http://<hostname>` too when the hostname is a loopback
     one such as `localhost`, on any port, as in development.
@@ -89,8 +90,9 @@ paths:
             `/precios`, so the Client is back on the page whose Draft they were
             editing (A3). Only a path on the Site's own origin counts: anything
             that could lead elsewhere, such as `//other.example` or
-            `https://other.example/`, or is longer than 1024 bytes, counts as
-            left out. The Site's home, `/`, when it is left out.
+            `https://other.example/`, is under `/_edity/`, where no page is, or
+            is longer than 1024 bytes, counts as left out. The Site's home,
+            `/`, when it is left out.
           schema:
             type: string
           example: /precios
@@ -128,6 +130,11 @@ paths:
         may view the Site, it sets the session cookie and the `edity=1` marker
         and goes back to the path the login was asked to `return` to (A1). The
         browser navigates here; the Editor does not fetch it.
+
+        A login that doesn't work out is answered with the page of
+        `continueFromHere`, which says first what went wrong. It leads back to
+        the path the login was asked to `return` to when the login is this
+        browser's, and otherwise to `/`.
       security: []
       parameters:
         - name: code
@@ -175,16 +182,16 @@ paths:
             it has no `code`, Zitadel answered an `error` or refused the
             `code`, or what Zitadel answered does not check out. No session.
           content:
-            text/plain:
+            text/html:
               schema:
-                $ref: '#/components/schemas/Message'
+                $ref: '#/components/schemas/Page'
         '403':
           description: |
             The person who logged in may not view the Site, or their account
             can't be let in. No session, and any session the browser had is
-            cleared (A1). The browser shows the message as a page, so it says
-            why in words, for the person themselves. For the Developer they
-            tell, it ends with one of these codes in brackets:
+            cleared (A1). The page says why in words, for the person
+            themselves. For the Developer they tell, it ends with one of these
+            codes in brackets:
 
             - `permission_denied`: they have access to the Site, but not to
               view it.
@@ -200,9 +207,9 @@ paths:
             The Editor never reads this answer, and the message says what the
             Developer has to fix.
           content:
-            text/plain:
+            text/html:
               schema:
-                $ref: '#/components/schemas/Message'
+                $ref: '#/components/schemas/Page'
         '404':
           $ref: '#/components/responses/UnknownSite'
         '503':
@@ -212,9 +219,43 @@ paths:
             session the browser had is cleared too: someone else may have
             logged in.
           content:
-            text/plain:
+            text/html:
               schema:
-                $ref: '#/components/schemas/Message'
+                $ref: '#/components/schemas/Page'
+
+  /_edity/api/continue:
+    get:
+      operationId: continueFromHere
+      tags: [Login]
+      summary: A page to continue from
+      description: |
+        A page for someone who arrives with no page to go back to, such as from
+        a login at Zitadel that was already finished. The browser navigates
+        here, from any site; the Editor does not fetch it.
+
+        The page is the same for everyone, since a browser that comes from
+        another site doesn't send the session's cookie. Its script then asks
+        `getSession`, and offers to continue as the Client, to use another
+        account and to log out, or to log in when there is no session. When it
+        gets no answer it says so, and offers to try again. It starts no login
+        until the person asks for one, and it speaks the Editor's languages.
+      security: []
+      parameters:
+        - name: return
+          in: query
+          description: Where on the Site to continue, by the rules of `login`'s `return`.
+          schema:
+            type: string
+          example: /precios
+      responses:
+        '200':
+          description: The page. No cache keeps it, and no other page can frame it.
+          content:
+            text/html:
+              schema:
+                $ref: '#/components/schemas/Page'
+        '404':
+          $ref: '#/components/responses/UnknownSite'
 
   /_edity/api/auth/logout:
     post:
@@ -643,11 +684,13 @@ components:
           schema:
             $ref: '#/components/schemas/Message'
     ZitadelUnavailable:
-      description: Zitadel could not be reached, so the Client can't log in for now. No session.
+      description: |
+        Zitadel could not be reached, so the Client can't log in for now. No
+        session. The page of `continueFromHere` says so.
       content:
-        text/plain:
+        text/html:
           schema:
-            $ref: '#/components/schemas/Message'
+            $ref: '#/components/schemas/Page'
 
   schemas:
     Session:
@@ -956,6 +999,10 @@ components:
       type: string
       pattern: ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$
       examples: [1.4.3]
+
+    Page:
+      description: A page for the person at the browser, in the Editor's languages.
+      type: string
 
     Message:
       description: A message for the Developer, in English. The Editor tells the Client what happened in their own language from the status alone (P5).

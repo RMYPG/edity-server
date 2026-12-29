@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Edity</title>
+<style>{{.Style}}</style>
+</head>
+<body>
+<main>
+<noscript><p>Esta página necesita JavaScript. This page needs JavaScript.</p></noscript>
+{{with .Problem}}<p id="problem"><span lang="es">{{.ES}}</span><span lang="en">{{.EN}}</span></p>{{end}}
+<div role="status">
+<p id="checking" data-state="checking"><span lang="es">Un momento…</span><span lang="en">One moment…</span></p>
+<p id="signed-in" data-state="signed-in" hidden><span lang="es">Has iniciado sesión en esta web.</span><span lang="en">You are signed in to this site.</span></p>
+<p id="signed-out" data-state="signed-out" hidden><span lang="es">No has iniciado sesión en esta web. Para editarla, inicia sesión aquí.</span><span lang="en">You are not signed in to this site. To edit it, sign in here.</span></p>
+<p id="paused" data-state="refused:paused" hidden><span lang="es">Has iniciado sesión, pero la edición de esta web está en pausa.</span><span lang="en">You are signed in, but editing this site is paused.</span></p>
+<p id="permission-denied" data-state="refused:permission_denied" hidden><span lang="es">Has iniciado sesión, pero no tienes permiso para editar esta web.</span><span lang="en">You are signed in, but you don’t have permission to edit this site.</span></p>
+<p id="expired" data-state="refused:expired" hidden><span lang="es">Has iniciado sesión, pero tu acceso a esta web ha terminado.</span><span lang="en">You are signed in, but your access to this site has ended.</span></p>
+<p id="no-access" data-state="refused:no_access" hidden><span lang="es">Has iniciado sesión, pero no tienes acceso a esta web.</span><span lang="en">You are signed in, but you have no access to this site.</span></p>
+<p id="other" data-state="refused:other" hidden><span lang="es">Has iniciado sesión, pero ahora mismo no puedes editar esta web.</span><span lang="en">You are signed in, but you can’t edit this site right now.</span></p>
+<p id="ask" data-state="refused" hidden><span lang="es">Habla con quien gestiona tu acceso.</span><span lang="en">Ask whoever manages your access.</span></p>
+<p id="unavailable" data-state="unavailable" hidden><span lang="es">Ahora mismo no se puede comprobar si has iniciado sesión. Vuelve a intentarlo dentro de un momento.</span><span lang="en">Whether you are signed in can’t be checked right now. Try again in a moment.</span></p>
+<p id="sign-out-failed" hidden><span lang="es">No se ha podido cerrar la sesión.</span><span lang="en">Signing out didn’t work.</span></p>
+</div>
+<a id="continue" class="main" data-state="signed-in" href="{{.Return}}" hidden><span lang="es">Continuar como</span><span lang="en">Continue as</span> <span id="name"></span></a>
+<a id="visit" class="main" data-state="refused" href="{{.Return}}" hidden><span lang="es">Ir a la web</span><span lang="en">Go to the site</span></a>
+<a id="sign-in" class="main" data-state="signed-out" href="/_edity/login?return={{.Return}}" hidden><span lang="es">Iniciar sesión</span><span lang="en">Sign in</span></a>
+<button id="retry" class="main" type="button" data-state="unavailable" hidden><span lang="es">Volver a intentarlo</span><span lang="en">Try again</span></button>
+<a id="another" data-state="signed-in refused" href="/_edity/login?return={{.Return}}" hidden><span lang="es">Usar otra cuenta</span><span lang="en">Use another account</span></a>
+<button id="sign-out" type="button" data-state="signed-in refused" hidden><span lang="es">Cerrar sesión</span><span lang="en">Sign out</span></button>
+</main>
+<script>{{.Script}}</script>
+</body>
+</html>

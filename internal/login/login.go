@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"time"
 	"uuid"
@@ -260,7 +261,7 @@ func (z *Zitadel) Start(w http.ResponseWriter, r *http.Request, s site.Site) (st
 		State:    rand.Text(),
 		Nonce:    rand.Text(),
 		Verifier: oauth2.GenerateVerifier(),
-		Return:   []byte(returnPath(r.URL.Query().Get("return"))),
+		Return:   []byte(ReturnPath(r.URL.Query().Get("return"))),
 		Expires:  z.now().Add(attemptLifetime),
 	}
 	sealed, err := z.sealer.seal(attemptCookie.name, a)
@@ -302,7 +303,8 @@ type session struct {
 }
 
 // Finish ends a login on s: it sets the session's cookies, and returns the
-// path to send the browser back to. Its errors are ErrNotALogin, a
+// path to send the browser back to, also with an error once it knows that the
+// login is this browser's. Its errors are ErrNotALogin, a
 // *RefusedError, ErrUnfitName, or any other when Zitadel or the database could
 // not be reached.
 func (z *Zitadel) Finish(w http.ResponseWriter, r *http.Request, s site.Site) (string, error) {
@@ -318,16 +320,17 @@ func (z *Zitadel) Finish(w http.ResponseWriter, r *http.Request, s site.Site) (s
 	}
 	// A login can be finished once, whatever comes of it.
 	attemptCookie.clear(w, r)
+	back := string(a.Return)
 
 	if answer := q.Get("error"); answer != "" {
-		return "", fmt.Errorf("%w: Zitadel answered %s", ErrNotALogin, answer)
+		return back, fmt.Errorf("%w: Zitadel answered %s", ErrNotALogin, answer)
 	}
 	if q.Get("code") == "" {
-		return "", fmt.Errorf("%w: no code", ErrNotALogin)
+		return back, fmt.Errorf("%w: no code", ErrNotALogin)
 	}
 	who, err := z.identify(r, a, q.Get("code"))
 	if err != nil {
-		return "", err
+		return back, err
 	}
 	sess, err := z.admit(r.Context(), s, who)
 	if err != nil {
@@ -335,15 +338,15 @@ func (z *Zitadel) Finish(w http.ResponseWriter, r *http.Request, s site.Site) (s
 		// longer be the one at this browser. That holds too when the database
 		// can't tell who they are.
 		clearSession(w, r)
-		return "", err
+		return back, err
 	}
 	sealed, err := z.sealer.seal(sessionCookie.name, sess)
 	if err != nil {
-		return "", err
+		return back, err
 	}
 	sessionCookie.set(w, r, sealed)
 	markerCookie.set(w, r, "1")
-	return string(a.Return), nil
+	return back, nil
 }
 
 // admit returns the session of who on s, once Edity knows them and lets them
@@ -511,13 +514,15 @@ func (z *Zitadel) Session(r *http.Request, s site.Site) (Session, error) {
 	}, nil
 }
 
-// returnPath is the path on the Site that value names, or the Site's home
+// ReturnPath is the path on the Site that value names, or the Site's home
 // when it could lead anywhere else: browsers read a second slash or a
-// backslash after the first as the start of another host.
-func returnPath(value string) string {
+// backslash after the first as the start of another host. So it is for a path
+// under /_edity/, where no page of the Site is: coming back from a login to
+// /_edity/login would start another.
+func ReturnPath(value string) string {
 	u, err := url.Parse(value)
 	if err != nil || len(value) > maxReturn || !strings.HasPrefix(value, "/") || strings.HasPrefix(value, "//") ||
-		strings.Contains(value, `\`) || u.Scheme != "" || u.Host != "" {
+		strings.Contains(value, `\`) || u.Scheme != "" || u.Host != "" || strings.HasPrefix(path.Clean(u.Path)+"/", "/_edity/") {
 		return "/"
 	}
 	return value

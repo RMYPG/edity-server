@@ -79,7 +79,7 @@ Earlier versions needed a `zitadelRole` and a `zitadelOrganizationId` for each S
 
 A Client logs in through Zitadel with OIDC's authorization code flow and PKCE. Zitadel only tells who they are: what they may do is in [Edity's database](#who-may-do-what). `GET /_edity/login` redirects to Zitadel, and `GET /_edity/api/auth/callback` checks the login, reads the account from Zitadel's userinfo endpoint, finds its Person and asks whether they may `view` the Site. Every login asks the person to authenticate at Zitadel again, however recently they did (`prompt=login`).
 
-An account gets 403 and no session, with the reason in words and its code, when:
+An account gets 403 and no session, on a [page](#a-page-to-continue-from) with the reason in words and its code, when:
 
 - it is of another Zitadel organization than `EDITY_ZITADEL_ORGANIZATION_ID` (`wrong_account`). The login asks Zitadel for that organization, with the scope `urn:zitadel:iam:org:id:<id>`, but the scope travels in a URL the browser can change, and Zitadel lets in accounts of the organization its Project is in. So the server checks the account's own organization, `urn:zitadel:iam:user:resourceowner:id` in userinfo. Zitadel leaves that claim out unless a scope asks for it, and a login whose scope was taken out is refused too;
 - its email address isn't confirmed (`email_unverified`);
@@ -98,7 +98,16 @@ A session is the `edity_session` cookie, `HttpOnly` and `SameSite=Strict` on `/_
 - A session gives no access by itself. Each request reads in the database whether the account is still its Person's, and what they may do now, so access that was removed stops the next one with a 403. The session stays, and works again if the access comes back.
 - Logging out leaves Zitadel's own session alone. It can't log the browser back in, because every login asks for credentials.
 
-Every API call but the callback refuses another origin (A4). `POST` must carry an `Origin` that is one of the Site's. `GET` may carry none, unless `Sec-Fetch-Site` says it comes from another origin, as a browser's `<img>` request from another page does. On a Site's real hostnames the `Origin` must be on the port the request came to. On a loopback hostname any port counts, as the Site's dev server has its own.
+Every API call refuses another origin (A4), except the two addresses the browser navigates to: the callback and the page to continue from. `POST` must carry an `Origin` that is one of the Site's. `GET` may carry none, unless `Sec-Fetch-Site` says it comes from another origin, as a browser's `<img>` request from another page does. On a Site's real hostnames the `Origin` must be on the port the request came to. On a loopback hostname any port counts, as the Site's dev server has its own.
+
+### A page to continue from
+
+`GET /_edity/api/continue` is for someone who ends up with nowhere to go, such as after going back to a login that is already finished. It offers to continue as whoever is logged in, to use another account and to log out. With no session it offers to log in, and when the server or the database gives no answer it says so and offers to try again. A login that doesn't work out is answered with the same page, which says first what went wrong. It is the address to give Zitadel as the default redirect of the organization of Edity's people.
+
+- It is under `/_edity/api/` because that is where a Site's hostname already sends requests to the server. Any other path under `/_edity/` but `/_edity/login` is a file of the Site.
+- The server doesn't look at the session to write it, since a browser that arrives from another site leaves a `SameSite=Strict` cookie out. The page's script asks `GET /_edity/api/session` instead, which is a call from the Site itself.
+- It leads only to a path of the Site, given in `return` as for a login, and never starts a login by itself.
+- Its script and style are in the page, and its content security policy allows those two and nothing else. The tests run the script with Node, without a browser.
 
 ## Publish
 

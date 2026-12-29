@@ -10,8 +10,8 @@ shellcheck = "0.11.0"
 infisical = "0.43.132"
 # The testdata/record.sh scripts read GitHub with it.
 gh = "2.102.0"
-# Runs the generators that read Prettier and @edity/core from an edity
-# checkout. The same version as edity's mise.toml.
+# Runs the script of the page to continue from in its tests, and the generators
+# that read Prettier and @edity/core from an edity checkout. The same version as edity's mise.toml.
 node = "24.22.1"
 
 # The PostgreSQL the tests run on, the major version of Edity's database:

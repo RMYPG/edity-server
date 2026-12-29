@@ -56,6 +56,7 @@ func New(sites *site.Registry, logger *slog.Logger, services Services) http.Hand
 	api.HandleFunc("GET /_edity/api/auth/callback", login.finish)
 	api.HandleFunc("POST /_edity/api/auth/logout", login.logout)
 	api.HandleFunc("GET /_edity/api/session", login.session)
+	api.HandleFunc("GET /_edity/api/continue", login.page)
 
 	// Everything but the health check goes through the Site lookup before a
 	// ServeMux sees it: a ServeMux redirects a path it would clean, such as

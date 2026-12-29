@@ -26,12 +26,13 @@ import (
 	"github.com/RMYPG/edity-server/internal/site"
 )
 
-// wantRefusal fails t unless rec is a login's 403 for reason: words for who
-// reads the page, and the code in brackets.
+// wantRefusal fails t unless rec is a login's 403 for reason: a page that says
+// so in words, in each language, with the code in brackets.
 func wantRefusal(t *testing.T, rec *httptest.ResponseRecorder, reason string) {
 	t.Helper()
-	if rec.Code != http.StatusForbidden || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/plain") ||
-		!regexp.MustCompile(`^[A-Z][^()]*[.] \(`+reason+`\)\n$`).MatchString(rec.Body.String()) {
+	code := ` [(]` + reason + `[)]</span>`
+	if rec.Code != http.StatusForbidden || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/html") ||
+		!regexp.MustCompile(`<p id="problem"><span lang="es">[A-Z][^()<]*[.]`+code+`<span lang="en">[A-Z][^()<]*[.]`+code+`</p>`).MatchString(rec.Body.String()) {
 		t.Errorf("status = %d, want %d for %s: %s", rec.Code, http.StatusForbidden, reason, rec.Body)
 	}
 }
@@ -214,7 +215,7 @@ func TestSomeoneNewIsToldTheyHaveNoSitesYet(t *testing.T) {
 	rec := b.logIn(luis, "/_edity/login")
 
 	wantRefusal(t, rec, "no_access")
-	if !strings.HasPrefix(rec.Body.String(), "You have no Sites yet.") {
+	if !strings.Contains(rec.Body.String(), ">You have no Sites yet. ") {
 		t.Errorf("the answer is %q, want it to say they have no Sites yet", rec.Body)
 	}
 	noSession(t, rec)
