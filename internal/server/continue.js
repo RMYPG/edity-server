@@ -88,7 +88,10 @@ function check() {
   return update(false);
 }
 
+let signingOut = false;
+
 async function signOut() {
+  signingOut = true;
   asked++;
   part('sign-out-failed').hidden = true;
   show('checking');
@@ -99,6 +102,7 @@ async function signOut() {
     // Perhaps only the answer was lost, so what it did is asked too.
   }
   await update(!done, done);
+  signingOut = false;
 }
 
 speak();
@@ -107,8 +111,8 @@ part('sign-out').addEventListener('click', signOut);
 // Also when the browser brings the page back as it was, after going Back.
 addEventListener('pageshow', check);
 // Another tab may have signed out, or in with another account, since. What the
-// page shows stays until the answer, unless it is waiting for one already.
+// page shows stays until the answer. A sign-out asks by itself once it is done.
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState !== 'visible' || !part('checking').hidden) return;
+  if (document.visibilityState !== 'visible' || signingOut) return;
   update(!part('sign-out-failed').hidden);
 });
