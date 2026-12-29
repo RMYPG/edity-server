@@ -237,9 +237,9 @@ paths:
         another site doesn't send the session's cookie. Its script then asks
         `getSession`, and offers to continue as the Client, to use another
         account and to log out, or to log in when there is no session. When it
-        gets no answer it says so, and offers to try again. It asks again when
-        the person comes back to its tab. It starts no login until they ask for
-        one, and it speaks the Editor's languages.
+        gets no answer it says so, and offers to try again or to log out. It
+        asks again when the person comes back to its tab. It starts no login
+        until they ask for one, and it speaks the Editor's languages.
       security: []
       parameters:
         - name: return

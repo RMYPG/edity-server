@@ -227,7 +227,7 @@ func TestThePageSaysWhatBecameOfTheSession(t *testing.T) {
 			step{english, "", "signed-out sign-in"}},
 		"an ended session": {func(lt *loginTest) { lt.exec("UPDATE person SET session_epoch = session_epoch + 1") },
 			step{english, "", "signed-out sign-in"}},
-		"a database that is down": {func(lt *loginTest) { lt.database(false) }, step{english, "", "unavailable retry"}},
+		"a database that is down": {func(lt *loginTest) { lt.database(false) }, step{english, "", "unavailable retry sign-out"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			lt := newLoginTest(t)
@@ -275,7 +275,7 @@ func TestThePageNeverTakesNoAnswerForNoSession(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			got := open(t, page, []string{"es-MX", "en"}, []any{given, b.session()}, "retry")
 
-			want := []step{{"es", "", "unavailable retry"}, {"es", "Ana García", "signed-in continue another sign-out"}}
+			want := []step{{"es", "", "unavailable retry sign-out"}, {"es", "Ana García", "signed-in continue another sign-out"}}
 			if !slices.Equal(got.Steps, want) {
 				t.Errorf("shows %+v, want %+v", got.Steps, want)
 			}
@@ -333,7 +333,7 @@ func TestSigningOutOnThePage(t *testing.T) {
 	}{
 		"it works":                       {logout, after, signedOut, "sign-in"},
 		"it fails":                       {failed, before, "signed-in sign-out-failed continue another sign-out", "continue"},
-		"it fails, and the server too":   {nil, nil, "unavailable sign-out-failed retry", "retry"},
+		"it fails, and the server too":   {nil, nil, "unavailable sign-out-failed retry sign-out", "retry"},
 		"it works, and the answer fails": {nil, after, signedOut, "sign-in"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -346,6 +346,51 @@ func TestSigningOutOnThePage(t *testing.T) {
 				t.Errorf("the focus is on %q, want the new main action, %s", got.Focused[1], c.focus)
 			}
 			if want := []string{asked, on, asked}; !slices.Equal(got.Calls, want) {
+				t.Errorf("it made the calls %q, want %q", got.Calls, want)
+			}
+		})
+	}
+}
+
+// The cookie outlives an outage of the database, so whoever has the device next
+// would have the session. Logging out needs no database.
+func TestSigningOutWhileTheSessionCannotBeChecked(t *testing.T) {
+	const (
+		unavailable = "unavailable retry sign-out"
+		failure     = "unavailable sign-out-failed retry sign-out"
+		signedOut   = "signed-out sign-in"
+		on          = "POST /_edity/api/auth/logout"
+	)
+	lt := newLoginTest(t)
+	b := lt.loggedIn()
+	page := b.get(continuePath)
+	lt.database(false)
+	down := b.session()
+	wantAnswer(t, "the session", down, "503")
+	logout := b.send(http.MethodPost, "/_edity/api/auth/logout", fromTheSite)
+	wantAnswer(t, "the logout", logout, "204")
+	lt.database(true)
+	after := b.session()
+	wantAnswer(t, "the session afterwards", after, "401")
+
+	for name, c := range map[string]struct {
+		logout, then any
+		want, focus  string
+	}{
+		"it works":                            {logout, after, signedOut, "sign-in"},
+		"it works, and the outage goes on":    {logout, down, signedOut, "sign-in"},
+		"it works, and the server is gone":    {logout, nil, signedOut, "sign-in"},
+		"it fails":                            {answer(http.StatusBadGateway, "no"), down, failure, "retry"},
+		"it is out of reach":                  {nil, down, failure, "retry"},
+		"someone else answers, as on a Wi-Fi": {answer(http.StatusOK, "<html>Welcome</html>"), down, failure, "retry"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := open(t, page, []string{"es"}, []any{down, c.logout, c.then}, "sign-out")
+
+			if !slices.Equal(got.visible(), []string{unavailable, c.want}) || got.Focused[1] != c.focus {
+				t.Errorf("shows %q with the focus on %q, want %q, then %q and %q", got.visible(), got.Focused[1], unavailable, c.want, c.focus)
+			}
+			if want := []string{askedOnce, on, askedOnce}; !slices.Equal(got.Calls, want) {
 				t.Errorf("it made the calls %q, want %q", got.Calls, want)
 			}
 		})

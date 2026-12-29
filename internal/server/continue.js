@@ -69,10 +69,13 @@ async function ask() {
 // one isn't shown.
 let asked = 0;
 
-async function update(signOutFailed) {
+// After a sign-out, signedOut is whether the server did it. Then nobody is
+// signed in here, even when it can't be asked again.
+async function update(signOutFailed, signedOut = false) {
   const mine = ++asked;
-  const { state, name, locale } = await ask();
+  const { state: found, name, locale } = await ask();
   if (mine !== asked) return;
+  const state = signedOut && found === 'unavailable' ? 'signed-out' : found;
   if (name !== undefined) part('name').textContent = name;
   if (locale !== undefined) speak(locale);
   part('sign-out-failed').hidden = !signOutFailed || state === 'signed-out';
@@ -91,11 +94,11 @@ async function signOut() {
   show('checking');
   let done = false;
   try {
-    done = (await call('POST', '/_edity/api/auth/logout')).ok;
+    done = (await call('POST', '/_edity/api/auth/logout')).status === 204;
   } catch {
     // Perhaps only the answer was lost, so what it did is asked too.
   }
-  await update(!done);
+  await update(!done, done);
 }
 
 speak();

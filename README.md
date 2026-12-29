@@ -102,7 +102,7 @@ Every API call refuses another origin (A4), except the two addresses the browser
 
 ### A page to continue from
 
-`GET /_edity/api/continue` is for someone who ends up with nowhere to go, such as after going back to a login that is already finished. It offers to continue as whoever is logged in, to use another account and to log out. With no session it offers to log in, and when the server or the database gives no answer it says so and offers to try again. A login that doesn't work out is answered with the same page, which says first what went wrong. It is the address to give Zitadel as the default redirect of the organization of Edity's people.
+`GET /_edity/api/continue` is for someone who ends up with nowhere to go, such as after going back to a login that is already finished. It offers to continue as whoever is logged in, to use another account and to log out. With no session it offers to log in, and when the server or the database gives no answer it says so and offers to try again or to log out, which needs no database. A login that doesn't work out is answered with the same page, which says first what went wrong. It is the address to give Zitadel as the default redirect of the organization of Edity's people.
 
 - It is under `/_edity/api/` because that is where a Site's hostname already sends requests to the server. Any other path under `/_edity/` but `/_edity/login` is a file of the Site.
 - The server doesn't look at the session to write it, since a browser that arrives from another site leaves a `SameSite=Strict` cookie out. The page's script asks `GET /_edity/api/session` instead, which is a call from the Site itself.
