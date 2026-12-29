@@ -90,9 +90,9 @@ paths:
             `/precios`, so the Client is back on the page whose Draft they were
             editing (A3). Only a path on the Site's own origin counts: anything
             that could lead elsewhere, such as `//other.example` or
-            `https://other.example/`, is under `/_edity/`, where no page is, or
-            is longer than 1024 bytes, counts as left out. The Site's home,
-            `/`, when it is left out.
+            `https://other.example/`, goes up with `/..`, is under `/_edity/`,
+            where no page is, or is longer than 1024 bytes, counts as left out.
+            The Site's home, `/`, when it is left out.
           schema:
             type: string
           example: /precios
@@ -237,8 +237,9 @@ paths:
         another site doesn't send the session's cookie. Its script then asks
         `getSession`, and offers to continue as the Client, to use another
         account and to log out, or to log in when there is no session. When it
-        gets no answer it says so, and offers to try again. It starts no login
-        until the person asks for one, and it speaks the Editor's languages.
+        gets no answer it says so, and offers to try again. It asks again when
+        the person comes back to its tab. It starts no login until they ask for
+        one, and it speaks the Editor's languages.
       security: []
       parameters:
         - name: return

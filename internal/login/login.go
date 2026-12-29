@@ -518,11 +518,14 @@ func (z *Zitadel) Session(r *http.Request, s site.Site) (Session, error) {
 // when it could lead anywhere else: browsers read a second slash or a
 // backslash after the first as the start of another host. So it is for a path
 // under /_edity/, where no page of the Site is: coming back from a login to
-// /_edity/login would start another.
+// /_edity/login would start another. And for one that goes up: http.Redirect
+// and browsers don't agree on where that ends, and http.Redirect goes up from
+// within a fragment too.
 func ReturnPath(value string) string {
 	u, err := url.Parse(value)
 	if err != nil || len(value) > maxReturn || !strings.HasPrefix(value, "/") || strings.HasPrefix(value, "//") ||
-		strings.Contains(value, `\`) || u.Scheme != "" || u.Host != "" || strings.HasPrefix(path.Clean(u.Path)+"/", "/_edity/") {
+		strings.Contains(value, `\`) || u.Scheme != "" || u.Host != "" ||
+		strings.Contains(u.Path+u.Fragment, "/..") || strings.HasPrefix(path.Clean(u.Path)+"/", "/_edity/") {
 		return "/"
 	}
 	return value

@@ -965,9 +965,15 @@ var returns = map[string]string{
 	"/%5Fedity/login":               "/",
 	"/precios/../_edity/login":      "/",
 	"/precios/%2e%2e/_edity/login":  "/",
-	"/_edityfoo":                    "/_edityfoo",
-	"/precios?from=/_edity/login":   "/precios?from=/_edity/login",
-	`/"><script>alert(1)</script>`:  `/"><script>alert(1)</script>`,
+	// http.Redirect would go up from within the fragment, and browsers would
+	// go up from the second slash.
+	"/precios#/../../_edity/login": "/",
+	"/_edity//../login":            "/",
+	"/precios/..":                  "/",
+	"/precios#plan..2":             "/precios#plan..2",
+	"/_edityfoo":                   "/_edityfoo",
+	"/precios?from=/_edity/login":  "/precios?from=/_edity/login",
+	`/"><script>alert(1)</script>`: `/"><script>alert(1)</script>`,
 }
 
 func TestALoginReturnsOnlyToAPathOnTheSite(t *testing.T) {

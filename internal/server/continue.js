@@ -19,12 +19,22 @@ function speak(locale) {
   document.documentElement.lang = spoken ?? 'en';
 }
 
+// Whether what had the keyboard's focus is gone, and the focus with it.
+let lostFocus = false;
+
 // Shows what is for state, such as `signed-in`, or `refused:paused`, which is
-// also a `refused`.
+// also a `refused`. A focus that is lost goes to the main action.
 function show(state) {
   const names = [state, state.split(':')[0]];
+  const focused = document.activeElement;
   for (const each of document.querySelectorAll('[data-state]')) {
     each.hidden = !each.dataset.state.split(' ').some((name) => names.includes(name));
+  }
+  lostFocus ||= focused?.hidden === true;
+  const main = document.querySelector('.main:not([hidden])');
+  if (lostFocus && main !== null) {
+    main.focus();
+    lostFocus = false;
   }
 }
 
@@ -32,40 +42,52 @@ function call(method, path) {
   return fetch(path, { method, cache: 'no-store', signal: AbortSignal.timeout(patience) });
 }
 
-// Asks who is signed in, and returns the state it is. Only a 401 says that
-// nobody is: anything the server didn't say is `unavailable`.
+// Asks who is signed in, and returns the state it is, with their name and
+// language when the server gives them. Only a 401 says that nobody is:
+// anything the server didn't say is `unavailable`.
 async function ask() {
   try {
     const answer = await call('GET', '/_edity/api/session');
-    if (answer.status === 401) return 'signed-out';
-    if (answer.status !== 200 && answer.status !== 403) return 'unavailable';
+    if (answer.status === 401) return { state: 'signed-out' };
+    if (answer.status !== 200 && answer.status !== 403) return { state: 'unavailable' };
     const { name, locale, reason } = await answer.json();
     if (answer.status === 200 && typeof name === 'string') {
-      part('name').textContent = name;
-      speak(locale);
-      return 'signed-in';
+      return { state: 'signed-in', name, locale };
     }
     if (answer.status === 403 && typeof reason === 'string') {
-      speak(locale);
       // A newer server may give a reason this page has no words for.
       const known = ['paused', 'permission_denied', 'expired', 'no_access'].includes(reason);
-      return `refused:${known ? reason : 'other'}`;
+      return { state: `refused:${known ? reason : 'other'}`, locale };
     }
   } catch {
     // Out of reach, too slow, or not the server's own answer.
   }
-  return 'unavailable';
+  return { state: 'unavailable' };
 }
 
-async function check() {
+// Counts the questions and the sign-outs, so that an answer from before the last
+// one isn't shown.
+let asked = 0;
+
+async function update(signOutFailed) {
+  const mine = ++asked;
+  const { state, name, locale } = await ask();
+  if (mine !== asked) return;
+  if (name !== undefined) part('name').textContent = name;
+  if (locale !== undefined) speak(locale);
+  part('sign-out-failed').hidden = !signOutFailed || state === 'signed-out';
+  show(state);
+}
+
+function check() {
   part('sign-out-failed').hidden = true;
   show('checking');
-  const state = await ask();
-  show(state);
-  return state;
+  return update(false);
 }
 
 async function signOut() {
+  asked++;
+  part('sign-out-failed').hidden = true;
   show('checking');
   let done = false;
   try {
@@ -73,8 +95,7 @@ async function signOut() {
   } catch {
     // Perhaps only the answer was lost, so what it did is asked too.
   }
-  const state = await check();
-  part('sign-out-failed').hidden = done || state === 'signed-out';
+  await update(!done);
 }
 
 speak();
@@ -82,3 +103,9 @@ part('retry').addEventListener('click', check);
 part('sign-out').addEventListener('click', signOut);
 // Also when the browser brings the page back as it was, after going Back.
 addEventListener('pageshow', check);
+// Another tab may have signed out, or in with another account, since. What the
+// page shows stays until the answer, unless it is waiting for one already.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible' || !part('checking').hidden) return;
+  update(!part('sign-out-failed').hidden);
+});

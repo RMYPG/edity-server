@@ -150,20 +150,36 @@ func TestThePageLeadsOnlyToAPathOnTheSite(t *testing.T) {
 
 // A run is what continue.mjs prints.
 type run struct {
-	Steps []step
-	Calls []string
+	Steps          []step
+	Focused, Calls []string
 }
+
+// visible is what each step shows.
+func (r run) visible() []string {
+	var all []string
+	for _, step := range r.Steps {
+		all = append(all, step.Visible)
+	}
+	return all
+}
+
+// A late answer comes after the next click.
+type late struct{ *httptest.ResponseRecorder }
 
 type step struct{ Language, Name, Visible string }
 
 // open runs the page's script. Its calls get answers, in their order: a
 // recorded answer of the server, nil when it can't be reached, or "never".
+// The clicks are what continue.mjs takes.
 func open(t *testing.T, page *httptest.ResponseRecorder, languages []string, answers []any, clicks ...string) run {
 	t.Helper()
 	given := []any{}
 	for _, answer := range answers {
 		if rec, ok := answer.(*httptest.ResponseRecorder); ok {
 			answer = map[string]any{"status": rec.Code, "body": rec.Body.String()}
+		}
+		if l, ok := answer.(late); ok {
+			answer = map[string]any{"status": l.Code, "body": l.Body.String(), "late": true}
 		}
 		given = append(given, answer)
 	}
@@ -228,6 +244,9 @@ func TestThePageSaysWhatBecameOfTheSession(t *testing.T) {
 			if !slices.Equal(got.Calls, []string{askedOnce}) {
 				t.Errorf("it made the calls %q, want one for the session", got.Calls)
 			}
+			if got.Focused[0] != "" {
+				t.Errorf("it takes the focus to %s, before anything is done", got.Focused[0])
+			}
 		})
 	}
 }
@@ -259,6 +278,9 @@ func TestThePageNeverTakesNoAnswerForNoSession(t *testing.T) {
 			want := []step{{"es", "", "unavailable retry"}, {"es", "Ana García", "signed-in continue another sign-out"}}
 			if !slices.Equal(got.Steps, want) {
 				t.Errorf("shows %+v, want %+v", got.Steps, want)
+			}
+			if got.Focused[1] != "continue" {
+				t.Errorf("the focus is on %q, want the new main action", got.Focused[1])
 			}
 		})
 	}
@@ -307,21 +329,80 @@ func TestSigningOutOnThePage(t *testing.T) {
 
 	for name, c := range map[string]struct {
 		logout, then any
-		want         string
+		want, focus  string
 	}{
-		"it works":                       {logout, after, signedOut},
-		"it fails":                       {failed, before, "signed-in sign-out-failed continue another sign-out"},
-		"it fails, and the server too":   {nil, nil, "unavailable sign-out-failed retry"},
-		"it works, and the answer fails": {nil, after, signedOut},
+		"it works":                       {logout, after, signedOut, "sign-in"},
+		"it fails":                       {failed, before, "signed-in sign-out-failed continue another sign-out", "continue"},
+		"it fails, and the server too":   {nil, nil, "unavailable sign-out-failed retry", "retry"},
+		"it works, and the answer fails": {nil, after, signedOut, "sign-in"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			got := open(t, page, []string{"es"}, []any{before, c.logout, c.then}, "sign-out")
 
-			if visible := []string{got.Steps[0].Visible, got.Steps[1].Visible}; !slices.Equal(visible, []string{signedIn, c.want}) {
-				t.Errorf("shows %q, want %q and then %q", visible, signedIn, c.want)
+			if !slices.Equal(got.visible(), []string{signedIn, c.want}) {
+				t.Errorf("shows %q, want %q and then %q", got.visible(), signedIn, c.want)
+			}
+			if got.Focused[1] != c.focus {
+				t.Errorf("the focus is on %q, want the new main action, %s", got.Focused[1], c.focus)
 			}
 			if want := []string{asked, on, asked}; !slices.Equal(got.Calls, want) {
 				t.Errorf("it made the calls %q, want %q", got.Calls, want)
+			}
+		})
+	}
+}
+
+// Another tab signs out, or in with another account, and this one shows what
+// was.
+func TestThePageAsksAgainWhenItsTabIsBack(t *testing.T) {
+	const (
+		signedIn  = "signed-in continue another sign-out"
+		failure   = "signed-in sign-out-failed continue another sign-out"
+		signedOut = "signed-out sign-in"
+		on        = "POST /_edity/api/auth/logout"
+	)
+	lt := newLoginTest(t)
+	b := lt.loggedIn()
+	page, before := b.get(continuePath), b.session()
+	other := answer(http.StatusOK, `{"name":"Bea","locale":"en","site":"edity-sandbox","permissions":["edit"]}`)
+	none := answer(http.StatusUnauthorized, "")
+	logout, refused := answer(http.StatusNoContent, ""), answer(http.StatusForbidden, "no")
+
+	for name, c := range map[string]struct {
+		answers []any
+		clicks  []string
+		visible []string
+		called  string // Who it says is signed in at the end, or was.
+		focus   string
+		calls   []string
+	}{
+		"signed out": {[]any{before, none}, []string{"hide", "return"},
+			[]string{signedIn, signedIn, signedOut}, "Ana García", "", []string{askedOnce, askedOnce}},
+		"another account": {[]any{before, other}, []string{"hide", "return"},
+			[]string{signedIn, signedIn, signedIn}, "Bea", "", []string{askedOnce, askedOnce}},
+		"a failure that still stands": {[]any{before, refused, before, before}, []string{"sign-out", "hide&return"},
+			[]string{signedIn, failure, failure}, "Ana García", "continue", []string{askedOnce, on, askedOnce, askedOnce}},
+		"a failure that no longer does": {[]any{before, refused, before, none}, []string{"sign-out", "hide&return"},
+			[]string{signedIn, failure, signedOut}, "Ana García", "sign-in", []string{askedOnce, on, askedOnce, askedOnce}},
+		"while signing out": {[]any{before, logout, none}, []string{"sign-out&hide&return"},
+			[]string{signedIn, signedOut}, "Ana García", "sign-in", []string{askedOnce, on, askedOnce}},
+		"and then signing out, answered first": {[]any{before, late{other}, logout, none}, []string{"hide&return&sign-out", "hide"},
+			[]string{signedIn, signedOut, signedOut}, "Ana García", "sign-in", []string{askedOnce, askedOnce, on, askedOnce}},
+		"and then signing out, answered later": {[]any{before, other, late{logout}, none}, []string{"hide&return&sign-out", "hide"},
+			[]string{signedIn, "checking", signedOut}, "Ana García", "sign-in", []string{askedOnce, askedOnce, on, askedOnce}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := open(t, page, []string{"es"}, c.answers, c.clicks...)
+
+			if !slices.Equal(got.visible(), c.visible) {
+				t.Errorf("shows %q, want %q", got.visible(), c.visible)
+			}
+			last := len(got.Steps) - 1
+			if got.Steps[last].Name != c.called || got.Focused[last] != c.focus {
+				t.Errorf("names %q with the focus on %q, want %q and %q", got.Steps[last].Name, got.Focused[last], c.called, c.focus)
+			}
+			if !slices.Equal(got.Calls, c.calls) {
+				t.Errorf("it made the calls %q, want %q", got.Calls, c.calls)
 			}
 		})
 	}
