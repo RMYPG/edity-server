@@ -1,10 +1,10 @@
 // The containers of the test stack: they start, stop and are removed by name.
-import { execFile } from 'node:child_process';
-import { createPublicKey, generateKeyPairSync, randomBytes } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { createHash, createPublicKey, generateKeyPairSync, randomBytes } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { chmod, cp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { promisify } from 'node:util';
 
 const images = {
   postgres: 'postgres:18.6-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5',
@@ -25,31 +25,68 @@ export const hosts = {
   mail: 'mail.edity.test',
 };
 
-const network = 'edity-stack';
-const outside = 'edity-stack-outside';
+// Each checkout has names of its own, so that several can run at once and none
+// removes another's.
+const checkout = createHash('sha256')
+  .update(realpathSync(import.meta.dirname))
+  .digest('hex')
+  .slice(0, 8);
+const network = `edity-stack-${checkout}`;
+const outside = `${network}-outside`;
 export const names = {
-  zitadelDatabase: 'edity-stack-zitadel-db',
-  database: 'edity-stack-db',
-  zitadel: 'edity-stack-zitadel',
-  login: 'edity-stack-login',
-  mail: 'edity-stack-mail',
-  server: 'edity-stack-server',
-  nginx: 'edity-stack-nginx',
+  zitadelDatabase: `${network}-zitadel-db`,
+  database: `${network}-db`,
+  zitadel: `${network}-zitadel`,
+  login: `${network}-login`,
+  mail: `${network}-mail`,
+  server: `${network}-server`,
+  nginx: `${network}-nginx`,
 };
 
-const exec = promisify(execFile);
+/** Aborted when someone stops a start or its tests. Cleaning up goes on. */
+export const stopping = new AbortController();
+
+/** Runs a program and returns what it prints. */
+function exec(file, args, { input = '', ...options } = {}) {
+  return new Promise((resolve, reject) => {
+    const running = spawn(file, args, options);
+    let stdout = '';
+    let stderr = '';
+    running.stdout.setEncoding('utf8').on('data', (text) => (stdout += text));
+    running.stderr.setEncoding('utf8').on('data', (text) => (stderr += text));
+    running.stdin.on('error', () => {}).end(input);
+    // It says so when it is stopped, and then still has to end.
+    let failure;
+    running.on('error', (error) => (failure ??= error));
+    running.on('close', (code) => {
+      if (failure) reject(failure);
+      else if (code === 0) resolve({ stdout, stderr });
+      else reject(Object.assign(new Error(`${file} ${args.join(' ')}\n${stderr.trim()}`), { stderr }));
+    });
+  });
+}
 
 /**
  * Runs docker and returns what it prints. Secrets go in `env`, for a `-e NAME`
  * with no value to pass on, or in `input`: arguments show in the process list.
  */
-export async function docker(args, { env = {}, input = '' } = {}) {
-  const running = exec('docker', args, {
-    env: { ...process.env, ...env },
-    maxBuffer: 64 * 2 ** 20,
-  });
-  running.child.stdin.on('error', () => {}).end(input);
-  return (await running).stdout.trim();
+export async function docker(args, { env = {}, input, cleaning = false } = {}) {
+  if (!cleaning) stopping.signal.throwIfAborted();
+  // Detached, Ctrl+C doesn't reach it: cut short, a container could still
+  // appear after the cleanup.
+  const { stdout } = await exec('docker', args, { env: { ...process.env, ...env }, input, detached: true });
+  return stdout.trim();
+}
+
+/**
+ * Promise.all that waits for all of it also when a part fails, and then throws
+ * the first error: what is still starting couldn't be cleaned up.
+ */
+export async function all(parts) {
+  const errors = [];
+  const results = await Promise.all(parts.map((part) => part.catch((error) => void errors.push(error))));
+  if (errors.length > 0) throw errors[0];
+  return results;
 }
 
 const secret = () => randomBytes(24).toString('hex');
@@ -58,6 +95,7 @@ const secret = () => randomBytes(24).toString('hex');
 export async function eventually(what, attempt, seconds = 60) {
   const deadline = Date.now() + seconds * 1000;
   for (;;) {
+    stopping.signal.throwIfAborted();
     try {
       return await attempt();
     } catch (error) {
@@ -89,36 +127,43 @@ export async function logs(lines = 40) {
   }
 }
 
-export async function isUp() {
-  return (await docker(['ps', '-aq', '-f', `name=^edity-stack-`])) !== '';
+/** Removes this checkout's containers and networks, whatever is left of them. */
+export async function clear() {
+  const remove = (...args) =>
+    docker(args, { cleaning: true }).catch((error) => {
+      if (!/No such|not found/i.test(error.stderr ?? '')) throw error;
+    });
+  // -v: the databases' volumes have no name, and go with them.
+  await all(Object.values(names).map((name) => remove('rm', '-f', '-v', name)));
+  await all([network, outside].map((name) => remove('network', 'rm', name)));
 }
 
-/** Removes what `up` made, whatever is left of it, and nothing else. */
+/** Removes the whole stack. Its directory goes last: no other starts until then. */
 export async function down(dir) {
-  const gone = (error) => {
-    if (!/No such|not found/i.test(error.stderr ?? '')) throw error;
-  };
-  await Promise.all(
-    // -v: the databases' volumes have no name, and go with them.
-    Object.values(names).map((name) => docker(['rm', '-f', '-v', name]).catch(gone)),
-  );
-  await Promise.all([network, outside].map((name) => docker(['network', 'rm', name]).catch(gone)));
+  await clear();
   await rm(dir, { recursive: true, force: true });
+}
+
+/** Downloads the images that aren't here yet. */
+export async function pull() {
+  await all(
+    Object.values(images).map(async (image) => {
+      const here = await docker(['image', 'inspect', '-f', 'here', image]).catch(() => '');
+      // Safe to cut short, since it makes no container.
+      if (here === '') await exec('docker', ['pull', '-q', image], { signal: stopping.signal });
+    }),
+  );
 }
 
 /** Starts everything but the server, which needs what is set up in Zitadel. */
 export async function up(dir) {
-  // Only this user can enter it, so the files inside can be readable by the
-  // containers' users.
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  await chmod(dir, 0o700);
-  await Promise.all(['tls', 'zitadel', 'login', 'server', 'nginx'].map((d) => mkdir(join(dir, d))));
+  await all(['tls', 'zitadel', 'login', 'server', 'nginx'].map((d) => mkdir(join(dir, d))));
 
   await certificate(dir);
   const admin = keyPair();
   const login = keyPair();
   const passwords = { zitadel: secret(), owner: secret(), runtime: secret(), command: secret() };
-  await Promise.all([
+  await all([
     writeFile(join(dir, 'zitadel', 'config.yaml'), zitadelConfig(admin, login)),
     writeFile(join(dir, 'login', 'key.pem'), login),
     writeFile(join(dir, 'nginx', 'nginx.conf'), nginxConfig()),
@@ -127,14 +172,14 @@ export async function up(dir) {
   // Nothing in this network reaches the internet, so the server can't call
   // GitHub, nor Zitadel its makers. nginx is also in the other one, only
   // because an internal network can't publish a port.
-  await Promise.all([docker(['network', 'create', '--internal', network]), docker(['network', 'create', outside])]);
+  await all([docker(['network', 'create', '--internal', network]), docker(['network', 'create', outside])]);
   const run = (name, args, env = {}) =>
     docker(
       ['run', '-d', '--name', name, '--network', network, ...Object.keys(env).flatMap((n) => ['-e', n]), ...args],
       { env },
     );
   const tls = ['-v', `${join(dir, 'tls')}:/tls:ro`];
-  await Promise.all([
+  await all([
     run(names.zitadelDatabase, [images.postgres], { POSTGRES_PASSWORD: passwords.zitadel }),
     run(
       names.database,
@@ -176,7 +221,7 @@ export async function up(dir) {
   // Over TCP: while it is being made, the database only listens on a socket.
   const accepts = (name) =>
     eventually(name, () => docker(['exec', name, 'pg_isready', '-q', '-h', '127.0.0.1', '-U', 'postgres']));
-  await Promise.all([
+  await all([
     accepts(names.zitadelDatabase).then(() =>
       run(
         names.zitadel,
@@ -218,13 +263,14 @@ export async function build(root, out) {
   await exec('go', ['build', '-o', out, './cmd/edity-server', 'github.com/RMYPG/migrate/cmd/migrate'], {
     cwd: root,
     env,
+    signal: stopping.signal,
   });
 }
 
 /** Brings the database up to date and starts the server, from `binaries`. */
 export async function startServer(dir, root, binaries, passwords, { clientId, organizationId }) {
   const files = join(dir, 'server');
-  await Promise.all([
+  await all([
     cp(binaries, files, { recursive: true }),
     cp(join(root, 'internal/database/migrations'), join(files, 'migrations'), { recursive: true }),
     writeFile(

@@ -1,11 +1,16 @@
-import { bar, cookies, expect, expectVisitorsPage, session, signIn, test, authenticate } from './stack.mjs';
+import { bar, cookies, expect, expectVisitorsPage, session, signIn, test, title, authenticate } from './stack.mjs';
 
-test('someone with access signs in, edits and signs out', async ({ page, context, stack }) => {
+test('someone with access signs in, edits, signs out and has to sign in again', async ({ page, context, stack }) => {
   const person = await stack.addPerson('Ada', 'view,edit,publish');
   await signIn(page, person);
   await expect(bar(page)).toContainText(person.name);
   expect(await session(page)).toMatchObject({ status: 200, permissions: ['view', 'edit', 'publish'] });
+  await expect(bar(page)).not.toContainText('1 change');
+  await page.getByRole('heading', { name: title }).fill('Another title');
+  await expect(bar(page)).toContainText('1 change');
 
+  // The Editor asks first, since there is a Draft.
+  page.once('dialog', (dialog) => dialog.accept());
   await bar(page).getByRole('button', { name: 'Sign out' }).click();
   await expect(bar(page)).toHaveCount(0);
   await expect.poll(() => cookies(context)).toEqual([]);
@@ -13,6 +18,13 @@ test('someone with access signs in, edits and signs out', async ({ page, context
   await page.reload({ waitUntil: 'networkidle' });
   await expect(page.locator('edity-root')).toHaveCount(0);
   await expectVisitorsPage(page);
+
+  // Zitadel still has a session of its own, which is not enough.
+  await page.goto('/_edity/login');
+  await authenticate(page, person);
+  await page.waitForURL('/');
+  await expect(bar(page)).toContainText('1 change');
+  await expect(page.getByRole('heading', { name: 'Another title' })).toBeVisible();
 });
 
 test('someone with no access is refused', async ({ page, context, stack }) => {
@@ -42,4 +54,25 @@ test('someone with no access, in a browser where another is signed in, ends that
   await expect(page.locator('#problem')).toContainText('You have no Sites yet. (no_access)');
   expect(await cookies(context)).toEqual([]);
   await expectVisitorsPage(page);
+});
+
+test('an account of another organization is refused', async ({ page, context, stack }) => {
+  const outsider = await stack.zitadel.addPerson('Olga', stack.state.applicationsId);
+  // Zitadel itself refuses them while the sign-in asks for the organization of
+  // Edity's people. The browser can take that out, and then only the server is
+  // left to refuse.
+  const answered = await context.request.get('/_edity/login', { maxRedirects: 0 });
+  const zitadel = new URL(answered.headers().location);
+  const asked = zitadel.searchParams.get('scope').split(' ');
+  const kept = asked.filter((scope) => !scope.startsWith('urn:zitadel:iam:org:id:'));
+  expect(kept).toHaveLength(asked.length - 1);
+  zitadel.searchParams.set('scope', kept.join(' '));
+
+  const callback = page.waitForResponse(/\/_edity\/api\/auth\/callback/);
+  await page.goto(zitadel.href);
+  await authenticate(page, outsider);
+  expect((await callback).status()).toBe(403);
+  await expect(page.locator('#problem')).toHaveText(/This account is not one of Edity's.*\(wrong_account\)$/);
+  expect(await cookies(context)).toEqual([]);
+  expect(await session(page)).toEqual({ status: 401 });
 });

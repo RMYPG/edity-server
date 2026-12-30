@@ -43,7 +43,7 @@ The tests replay what others answered, recorded once:
 
 `mise run stack:test` starts a private copy of everything on this computer, tests it in Chromium, Firefox, WebKit and WebKit as an iPhone, and removes it. The copy has this checkout's server with its own database, a Zitadel with its hosted login, a mailbox that delivers nothing, and a small Site with the published Editor. It takes about three minutes. It needs Docker, OpenSSL and Playwright's browsers, which `mise run stack:browsers` downloads.
 
-The tests are in `test/stack/tests`: signing in and out, someone without access, a stopped database, going back to a used sign-in, a new password, and access that is removed or paused. What follows the task goes to Playwright, such as `mise run stack:test --project=chromium -g database`.
+The tests are in `test/stack/tests`: signing in, editing and signing out, someone without access or of another organization, a stopped database, going back to a used sign-in, a new password, and access that is removed or paused. What follows the task goes to Playwright, such as `mise run stack:test --project=chromium -g database`.
 
 To look around by hand:
 
@@ -51,9 +51,10 @@ To look around by hand:
 2. `mise run stack:open` opens it in a browser. The addresses end in `.test` and work only there.
 3. `mise run stack:down` removes it. Until then `mise run stack:test` uses it, and leaves it.
 
-- Every key and password is new for each copy, in `test/stack/.run`, and goes with it.
+- Every key and password is new for each copy, in `test/stack/.run`, and goes with it. The mailbox has no password: whoever uses this computer meanwhile can read what these made-up accounts receive.
 - The copy can't reach the internet, so it calls no GitHub: nothing is published, and an allowed Publish answers 503. No rollout status service answers either.
-- Its containers and networks are called `edity-stack-…`, and `stack:down` removes only those. The images stay.
+- Each checkout has a copy of its own, so several can run at once. The containers and networks are called `edity-stack-<checkout>-…`, and `stack:down` removes only those of its checkout. The images stay.
+- Ctrl+C while it starts or tests removes everything too.
 
 ## Configuration
 

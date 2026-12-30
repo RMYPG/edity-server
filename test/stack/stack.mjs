@@ -1,11 +1,25 @@
 // The test stack: edity-server from this checkout with everything around it,
 // on this computer alone. See "Browser tests on the whole system" in README.md.
 import { spawn } from 'node:child_process';
-import { readFile, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { chromium } from '@playwright/test';
-import { build, command, down, eventually, hide, hosts, isUp, logs, startServer, up } from './containers.mjs';
+import {
+  all,
+  build,
+  clear,
+  command,
+  down,
+  eventually,
+  hide,
+  hosts,
+  logs,
+  pull,
+  startServer,
+  stopping,
+  up,
+} from './containers.mjs';
 import { startProxy } from './proxy.mjs';
 import { ask, setUp, Zitadel } from './zitadel.mjs';
 
@@ -14,6 +28,9 @@ const root = join(here, '..', '..');
 const dir = join(here, '.run');
 const stateFile = join(dir, 'state.json');
 const peopleFile = join(dir, 'people.json');
+// The process that starts the stack or tests it and removes it again. A stack
+// that `up` left running has none.
+const ownerFile = join(dir, 'owner');
 
 /** Runs a program of node_modules, and returns the code it ends with. */
 function program(name, args, { cwd = here, env = {}, quiet = false } = {}) {
@@ -22,6 +39,8 @@ function program(name, args, { cwd = here, env = {}, quiet = false } = {}) {
       cwd,
       env: { ...process.env, ...(process.stdout.isTTY && { FORCE_COLOR: '1' }), ...env },
       stdio: ['ignore', quiet ? 'ignore' : 'pipe', 'pipe'],
+      signal: stopping.signal,
+      killSignal: 'SIGINT',
     });
     for (const [from, to] of [
       [running.stdout, process.stdout],
@@ -32,18 +51,67 @@ function program(name, args, { cwd = here, env = {}, quiet = false } = {}) {
         to.write(`${hide(line)}\n`);
       });
     }
-    running.on('error', reject);
-    running.on('close', (code) => resolve(code ?? 1));
+    let failure;
+    running.on('error', (error) => (failure ??= error));
+    running.on('close', (code) => (failure ? reject(failure) : resolve(code ?? 1)));
   });
 }
 
+const exists = (file) =>
+  access(file).then(
+    () => true,
+    () => false,
+  );
+
+/** Refuses while another process starts, tests or removes this stack. */
+async function refuseIfOwned() {
+  const owner = await readFile(ownerFile, 'utf8').catch(() => '');
+  if (owner === '') return;
+  // Its number may be another program's by now, such as after a restart.
+  const running = await new Promise((resolve) => {
+    const asked = spawn('ps', ['-o', 'args=', '-p', owner], { stdio: ['ignore', 'pipe', 'ignore'] });
+    let text = '';
+    asked.stdout.on('data', (part) => (text += part));
+    asked.on('error', () => resolve(false));
+    asked.on('close', () => resolve(text.includes('stack.mjs')));
+  });
+  if (running) throw new Error(`Another run has this checkout's stack, process ${owner}: wait for it or stop it.`);
+}
+
+/**
+ * Makes the directory of this run, or refuses when there is one. It appears
+ * complete, so of two starts at once only one gets it. Only this user can enter
+ * it, so the files inside can be readable by the containers' users.
+ */
+async function claim() {
+  const mine = await mkdtemp(`${dir}-`);
+  try {
+    await writeFile(join(mine, 'owner'), `${process.pid}`);
+    await rename(mine, dir);
+  } catch (error) {
+    await rm(mine, { recursive: true });
+    if (!['ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error;
+    await refuseIfOwned();
+    throw new Error('This checkout has a stack already: `mise run stack:down` removes it.');
+  }
+}
+
 async function start() {
-  if (await isUp()) throw new Error('A stack is already there: `mise run stack:down` removes it.');
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+    process.on(signal, () => {
+      if (!stopping.signal.aborted) console.error('Stopping: everything is removed first.');
+      stopping.abort(new Error('Stopped before the end.'));
+    });
+  }
+  await claim();
   const started = Date.now();
   const step = (what) => console.log(`${((Date.now() - started) / 1000).toFixed(0).padStart(3)} s  ${what}`);
   const binaries = join(dir, 'bin');
   try {
-    await Promise.all([
+    // Left by a run whose directory is gone.
+    await clear();
+    await all([
+      pull(),
       build(root, binaries),
       program('astro', ['build'], {
         cwd: join(here, 'site'),
@@ -53,7 +121,7 @@ async function start() {
         if (code !== 0) throw new Error('The Site did not build: run `astro build` in test/stack/site.');
       }),
     ]);
-    step('the server and the Site are built');
+    step('the server and the Site are built, and the images are here');
     const { port, admin, passwords } = await up(dir);
     step('the containers run');
     await eventually(
@@ -68,7 +136,7 @@ async function start() {
     const set = await setUp(new Zitadel({ port, admin }));
     const zitadel = new Zitadel({ port, admin, ...set });
     await startServer(dir, root, binaries, passwords, set);
-    const [developer, editor, stranger] = await Promise.all(
+    const [developer, editor, stranger] = await all(
       ['Developer', 'Editor', 'Stranger'].map((name) => eventually(name, () => zitadel.addPerson(name))),
     );
     const { organization } = await eventually('the first Organization', () =>
@@ -94,10 +162,11 @@ async function start() {
       const { status } = await ask(port, hosts.site, '/_edity/api/session');
       if (status !== 401) throw new Error(`HTTP ${status}`);
     });
+    stopping.signal.throwIfAborted();
     step('everything is ready');
     return port;
   } catch (error) {
-    await logs().catch(() => {});
+    if (!stopping.signal.aborted) await logs().catch(() => {});
     await down(dir);
     throw error;
   }
@@ -130,6 +199,8 @@ async function tests(args) {
 const commands = {
   async up() {
     const port = await start();
+    // From here on it stays.
+    await rm(ownerFile);
     console.log(`
 The Site:     https://${hosts.site}/  (to sign in: /_edity/login)
 The mailbox:  https://${hosts.mail}/
@@ -145,6 +216,7 @@ or your own Chrome, with a profile only for this:
 \`mise run stack:test\` tests this stack and leaves it. \`mise run stack:down\` removes it.`);
   },
   async down() {
+    await refuseIfOwned();
     await down(dir);
   },
   async open() {
@@ -159,14 +231,11 @@ or your own Chrome, with a profile only for this:
     proxy.stop();
   },
   async test(args) {
-    if (await isUp()) return tests(args);
-    for (const signal of ['SIGINT', 'SIGTERM']) {
-      process.once(signal, () => void down(dir).finally(() => process.exit(1)));
-    }
+    if ((await exists(stateFile)) && !(await exists(ownerFile))) return tests(args);
     await start();
     try {
       const failed = await tests(args);
-      if (failed) await logs(15);
+      if (failed && !stopping.signal.aborted) await logs(15);
       return failed;
     } finally {
       await down(dir);
@@ -179,4 +248,11 @@ if (!Object.hasOwn(commands, name)) {
   console.error(`usage: stack.mjs ${Object.keys(commands).join('|')}`);
   process.exit(2);
 }
-process.exitCode = (await commands[name](args)) ?? 0;
+try {
+  process.exitCode = (await commands[name](args)) ?? 0;
+} catch (error) {
+  console.error(
+    hide(stopping.signal.aborted ? stopping.signal.reason.message : `${error.message}\n${error.cause ?? ''}`),
+  );
+  process.exitCode = 1;
+}

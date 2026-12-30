@@ -95,8 +95,8 @@ export class Zitadel {
 }
 
 /**
- * Sets Zitadel up as Edity needs it (README, "Login"), and returns the client
- * and the organization of Edity's people.
+ * Sets Zitadel up as Edity needs it (README, "Login"), and returns the client,
+ * the organization of Edity's people and the one its Project is in.
  */
 export async function setUp(zitadel) {
   const post = (path, body, organization) =>
@@ -147,5 +147,5 @@ export async function setUp(zitadel) {
       version: 'OIDC_VERSION_1_0',
     },
   });
-  return { organizationId: people, clientId: oidcConfiguration.clientId };
+  return { organizationId: people, applicationsId: applications, clientId: oidcConfiguration.clientId };
 }
