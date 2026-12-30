@@ -3,7 +3,10 @@ go = "1.27.5"
 golangci-lint = "2.15.0"
 # Lints the OpenAPI file, api/openapi.yaml.
 vacuum = "0.35.7"
-jactionlint = "2.3.0"
+# Named by its GitHub repository: mise's own source for jactionlint asks
+# GitHub's API for its releases even when mise.lock holds the address, and a
+# Claude Code cloud session can't reach that API.
+"github:jdx/jactionlint" = "2.3.0"
 # jactionlint checks workflow scripts with it.
 shellcheck = "0.11.0"
 # Same version as platform's mise.toml.
