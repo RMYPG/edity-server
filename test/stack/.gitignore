@@ -1,0 +1,8 @@
+node_modules/
+# What one run makes: keys, passwords and the built server.
+.run/
+.run-*/
+# What Playwright keeps of the tests that failed.
+results/
+site/dist/
+site/.astro/

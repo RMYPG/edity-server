@@ -1,0 +1,5 @@
+{
+  "title": "Bread from a street that does not exist",
+  "lead": "An invented bakery, for the tests of edity-server.",
+  "breads": ["Rye", "Spelt", "Olive"]
+}
