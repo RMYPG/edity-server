@@ -1,5 +1,5 @@
 # Keep the Go version in step with mise.toml.
-FROM golang:1.27.2 AS build
+FROM golang:1.27.5 AS build
 WORKDIR /src
 
 COPY go.* ./
