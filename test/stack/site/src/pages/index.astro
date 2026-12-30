@@ -1,0 +1,36 @@
+---
+import { editable } from '@edity/astro/editable';
+import Items from '@edity/astro/Items.astro';
+import { getEntry } from 'astro:content';
+import { homeFields } from '../content.config';
+
+const entry = await getEntry('home', 'home');
+if (!entry) throw new Error('The home page has no content entry');
+const home = editable(homeFields, entry);
+const breads = home.list('breads');
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <title>Test bakery</title>
+  </head>
+  <body data-edity-page={home.page}>
+    <main>
+      <h1 data-edity-field={home.field('title')}>{entry.data.title}</h1>
+      <p data-edity-field={home.field('lead')}>{entry.data.lead}</p>
+      <ul data-edity-list={breads.path}>
+        <Items of={breads}>
+          {(bread) => (
+            <li data-edity-item={bread.path} data-edity-field={bread.field()}>
+              {bread.value}
+            </li>
+          )}
+        </Items>
+      </ul>
+    </main>
+  </body>
+</html>

@@ -1,0 +1,13 @@
+{
+  "name": "edity-server-stack",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@edity/astro": "0.2.1",
+    "@edity/core": "0.2.1",
+    "@playwright/test": "1.64.1",
+    "astro": "7.5.5",
+    "prettier": "3.9.10",
+    "zod": "4.6.7"
+  }
+}

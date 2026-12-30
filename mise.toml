@@ -77,6 +77,37 @@ description = "Run the server locally with the dev secrets, as the Developer's o
 env = { EDITY_SITES_FILE = "sites.dev.json", EDITY_ADDR = "127.0.0.1:8080" }
 run = "infisical run --env=dev --path=/github -- go run ./cmd/edity-server"
 
+[tasks."stack:deps"]
+description = "Install what the test stack needs from npm, from its lockfile"
+dir = "{{config_root}}/test/stack"
+run = "npm ci --ignore-scripts --no-audit --no-fund"
+sources = ["package.json", "package-lock.json"]
+outputs = { auto = true }
+
+[tasks."stack:browsers"]
+description = "Download the browsers the test stack uses, for Playwright"
+depends = ["stack:deps"]
+run = "test/stack/node_modules/.bin/playwright install"
+
+[tasks."stack:test"]
+description = "Test this server in real browsers with Zitadel, a database and a Site around it, in Docker, and remove it all (not part of ci). Takes Playwright's arguments, such as --project=chromium"
+depends = ["stack:deps"]
+raw_args = true
+run = "node test/stack/stack.mjs test"
+
+[tasks."stack:up"]
+description = "Start the same, and leave it running to open by hand"
+depends = ["stack:deps"]
+run = "node test/stack/stack.mjs up"
+
+[tasks."stack:open"]
+description = "Open the running test stack in a browser"
+run = "node test/stack/stack.mjs open"
+
+[tasks."stack:down"]
+description = "Remove the running test stack"
+run = "node test/stack/stack.mjs down"
+
 [tasks."record:progress"]
 description = "Record the GitHub answers internal/progress's tests replay, from RMYPG/edity-sandbox, reading only, as whoever gh is logged in as"
 dir = "{{config_root}}/internal/progress/testdata"

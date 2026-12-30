@@ -24,6 +24,8 @@ mise run ci
 
 Tests that need a database run on a real PostgreSQL, which mise installs too: each package's tests start their own, on a Unix socket in a temporary directory, and it stops with them. It needs no Docker and refuses to run as root.
 
+`mise run stack:test` tries the whole system in browsers (see [Browser tests on the whole system](#browser-tests-on-the-whole-system)). It needs Docker, and is not part of `mise run ci`.
+
 `mise run dev` starts the server on `localhost:8080` with the `dev` secrets of the `edity` Infisical project, which it reads as your own Infisical user: log in once with `infisical login`. It serves the Sites in [`sites.dev.json`](sites.dev.json), where `edity-sandbox` answers on `localhost`. It listens on loopback only. Until those secrets hold Zitadel's values, the placeholders in `mise.toml` let it start, and `/_edity/login` answers 503. Until they hold `EDITY_ZITADEL_ORGANIZATION_ID` and `EDITY_DATABASE_URL` as well, nobody can log in. That database needs its tables (see [Migrations](#migrations)) and a Site whose address name is `edity-sandbox` (see [Who may do what](#who-may-do-what)). Until they hold an `EDITY_SESSION_KEY`, the key is a new random one on each run, so sessions end when the server restarts. The rollout status service answers only inside the cluster, so `EDITY_SITE_STATUS_URL` is a placeholder in `mise.toml` too, and the progress of a released Publish answers 503.
 
 `mise run check:sandbox` publishes on `RMYPG/edity-sandbox` for real, with the same secrets: it changes a Field, waits for the Release, and puts it back, so it makes two commits on the sandbox's `main` and two Releases. It also checks that a Conflict and a broken Limit commit nothing. It takes as long as two runs of the sandbox's CI, and is not part of `mise run ci`.
@@ -36,6 +38,22 @@ The tests replay what others answered, recorded once:
 - `internal/rollouttest/testdata` holds the platform's rollout status service's answers about `edity-sandbox`'s production, recorded live on 2026-11-10 in milestone 3 of the platform's [rollout status plan](https://github.com/RMYPG/platform/blob/main/docs/exec-plans/active/site-rollout-status.md). The service answers only inside the cluster, so no task records them: `internal/rollouttest` says where each comes from, and builds the answers nothing recorded as the [contract](https://github.com/RMYPG/site-status/blob/main/docs/contract.md) describes them.
 - `mise run record:prettier <edity>` records what Prettier makes of `internal/content`'s cases, and `mise run generate:emoji <edity>` writes `internal/content/emoji.go`, the width tables Prettier fits lines with (see [Publish](#publish)). Both run the Prettier of the edity checkout at `<edity>`, after `mise run deps` there.
 - `mise run record:core-violations <edity>` records what `@edity/core` finds in the contracts' page fixtures, which `internal/fields` compares with its own. The edity checkout has to be at the contracts tag `go.mod` pins, built with `mise run build`.
+
+### Browser tests on the whole system
+
+`mise run stack:test` starts a private copy of everything on this computer, tests it in Chromium, Firefox, WebKit and WebKit as an iPhone, and removes it. The copy has this checkout's server with its own database, a Zitadel with its hosted login, a mailbox that delivers nothing, and a small Site with the published Editor. It takes about three minutes. It needs Docker, OpenSSL and Playwright's browsers, which `mise run stack:browsers` downloads.
+
+The tests are in `test/stack/tests`: signing in and out, someone without access, a stopped database, going back to a used sign-in, a new password, and access that is removed or paused. What follows the task goes to Playwright, such as `mise run stack:test --project=chromium -g database`.
+
+To look around by hand:
+
+1. `mise run stack:up` starts the same and leaves it running. It prints the addresses and the file with two accounts.
+2. `mise run stack:open` opens it in a browser. The addresses end in `.test` and work only there.
+3. `mise run stack:down` removes it. Until then `mise run stack:test` uses it, and leaves it.
+
+- Every key and password is new for each copy, in `test/stack/.run`, and goes with it.
+- The copy can't reach the internet, so it calls no GitHub: nothing is published, and an allowed Publish answers 503. No rollout status service answers either.
+- Its containers and networks are called `edity-stack-…`, and `stack:down` removes only those. The images stay.
 
 ## Configuration
 
