@@ -3,7 +3,10 @@ go = "1.27.5"
 golangci-lint = "2.15.0"
 # Lints the OpenAPI file, api/openapi.yaml.
 vacuum = "0.35.7"
-jactionlint = "2.3.0"
+# Named by its GitHub repository: mise's own source for jactionlint asks
+# GitHub's API for its releases even when mise.lock holds the address, and a
+# Claude Code cloud session can't reach that API.
+"github:jdx/jactionlint" = "2.3.0"
 # jactionlint checks workflow scripts with it.
 shellcheck = "0.11.0"
 # Same version as platform's mise.toml.
@@ -32,6 +35,12 @@ linux-x64 = { checksum = "sha256:53ca01952cb581145e4fb16b6b3b675da345a82879f3507
 # stays, so that the commands can be run on a database of one's own. The session
 # key is new each time: anyone can read a fixed one here, and forge a session on
 # a dev server that holds the publisher's real key.
+[settings]
+# mise.lock is only for Claude Code cloud sessions, which can't ask GitHub's
+# API where a tool is (docs/agents/cloud-sessions.md in the edity repository).
+# Read here, every install would rewrite it.
+lockfile = false
+
 [env]
 EDITY_ZITADEL_ISSUER = "https://zitadel.invalid"
 EDITY_ZITADEL_CLIENT_ID = "dev"
@@ -58,9 +67,30 @@ run = [
 description = "Run the tests"
 run = "go test ./..."
 
+[tasks.lock]
+description = "Write mise.lock again, after changing a version in [tools]"
+run = "MISE_LOCKFILE=true mise lock --platform linux-x64"
+
+[tasks."lock:check"]
+description = "Check that mise.lock holds every tool pinned here, so that a Claude Code cloud session can install them without GitHub's API"
+shell = "bash -c"
+run = '''
+set -euo pipefail
+# With nothing installed, locked mode has to find every tool in mise.lock.
+data=$(mktemp -d)
+trap 'rm -rf "$data"' EXIT
+# Only this file's tools: not those of the user's own configuration, nor of a
+# checkout this one is a worktree inside.
+if ! MISE_DATA_DIR="$data" MISE_CONFIG_DIR="$data" MISE_CEILING_PATHS="$(dirname "$MISE_PROJECT_ROOT")" \
+  MISE_LOCKFILE=true MISE_LOCKED=true mise install --dry-run; then
+  echo "mise.lock is behind mise.toml: run \`mise run lock\` and commit mise.lock" >&2
+  exit 1
+fi
+'''
+
 [tasks.ci]
 description = "Run the linters and the tests, as CI does before building the image"
-depends = ["lint", "test"]
+depends = ["lint", "test", "lock:check"]
 
 [tasks."check:sandbox"]
 description = "Publish on RMYPG/edity-sandbox for real, twice, and wait for each Release, as the Developer's own Infisical user (not part of ci)"
