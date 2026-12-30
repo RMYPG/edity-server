@@ -2,7 +2,7 @@
 
 ## Tooling
 
-Every development tool is declared in `mise.toml` and run through mise (`mise install`, then `mise exec` or `mise run`). Add a tool to `mise.toml`, pinned, before using it.
+Every development tool is declared in `mise.toml` and run through mise (`mise install`, then `mise exec` or `mise run`). Add a tool to `mise.toml`, pinned, before using it, and commit `mise.lock`, which `mise install` then writes again.
 
 ## Domain docs
 
