@@ -56,23 +56,30 @@ test('someone with no access, in a browser where another is signed in, ends that
   await expectVisitorsPage(page);
 });
 
-test('an account of another organization is refused', async ({ page, context, stack }) => {
-  const outsider = await stack.zitadel.addPerson('Olga', stack.state.applicationsId);
-  // Zitadel itself refuses them while the sign-in asks for the organization of
-  // Edity's people. The browser can take that out, and then only the server is
-  // left to refuse.
-  const answered = await context.request.get('/_edity/login', { maxRedirects: 0 });
-  const zitadel = new URL(answered.headers().location);
-  const asked = zitadel.searchParams.get('scope').split(' ');
-  const kept = asked.filter((scope) => !scope.startsWith('urn:zitadel:iam:org:id:'));
-  expect(kept).toHaveLength(asked.length - 1);
-  zitadel.searchParams.set('scope', kept.join(' '));
+// Zitadel itself refuses them while the sign-in asks for the organization of
+// Edity's people. The browser can change that, and then only the server is left
+// to refuse. It learns their organization in the first case. In the second,
+// Zitadel doesn't tell it.
+for (const [change, scopeFor] of [
+  ['asking for that one', (organization) => [`urn:zitadel:iam:org:id:${organization}`]],
+  ['asking for none', () => []],
+]) {
+  test(`an account of another organization is refused, ${change}`, async ({ page, context, stack }) => {
+    const { applicationsId } = stack.state;
+    const outsider = await stack.zitadel.addPerson('Olga', applicationsId);
+    const answered = await context.request.get('/_edity/login', { maxRedirects: 0 });
+    const zitadel = new URL(answered.headers().location);
+    const asked = zitadel.searchParams.get('scope').split(' ');
+    const kept = asked.filter((scope) => !scope.startsWith('urn:zitadel:iam:org:id:'));
+    expect(kept).toHaveLength(asked.length - 1);
+    zitadel.searchParams.set('scope', [...kept, ...scopeFor(applicationsId)].join(' '));
 
-  const callback = page.waitForResponse(/\/_edity\/api\/auth\/callback/);
-  await page.goto(zitadel.href);
-  await authenticate(page, outsider);
-  expect((await callback).status()).toBe(403);
-  await expect(page.locator('#problem')).toHaveText(/This account is not one of Edity's.*\(wrong_account\)$/);
-  expect(await cookies(context)).toEqual([]);
-  expect(await session(page)).toEqual({ status: 401 });
-});
+    const callback = page.waitForResponse(/\/_edity\/api\/auth\/callback/);
+    await page.goto(zitadel.href);
+    await authenticate(page, outsider);
+    expect((await callback).status()).toBe(403);
+    await expect(page.locator('#problem')).toHaveText(/This account is not one of Edity's.*\(wrong_account\)$/);
+    expect(await cookies(context)).toEqual([]);
+    expect(await session(page)).toEqual({ status: 401 });
+  });
+}

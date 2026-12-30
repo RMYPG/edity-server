@@ -28,8 +28,8 @@ const root = join(here, '..', '..');
 const dir = join(here, '.run');
 const stateFile = join(dir, 'state.json');
 const peopleFile = join(dir, 'people.json');
-// The process that starts the stack or tests it and removes it again. A stack
-// that `up` left running has none.
+// The process that starts the stack or tests it. A stack that `up` left running
+// has none until it is tested.
 const ownerFile = join(dir, 'owner');
 
 /** Runs a program of node_modules, and returns the code it ends with. */
@@ -96,13 +96,18 @@ async function claim() {
   }
 }
 
-async function start() {
+/** Lets what runs end in order when someone stops it. */
+function stopInOrder(message) {
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
     process.on(signal, () => {
-      if (!stopping.signal.aborted) console.error('Stopping: everything is removed first.');
+      if (!stopping.signal.aborted) console.error(message);
       stopping.abort(new Error('Stopped before the end.'));
     });
   }
+}
+
+async function start() {
+  stopInOrder('Stopping: everything is removed first.');
   await claim();
   const started = Date.now();
   const step = (what) => console.log(`${((Date.now() - started) / 1000).toFixed(0).padStart(3)} s  ${what}`);
@@ -180,6 +185,27 @@ async function readState() {
   }
 }
 
+/**
+ * Tests a stack that `up` left, and leaves it. Meanwhile nobody else tests or
+ * removes it: some of the tests stop its database or pause its Site.
+ */
+async function testsOfRunning(args) {
+  stopInOrder('Stopping: the stack stays.');
+  try {
+    // wx: of two at once, only one makes it.
+    await writeFile(ownerFile, `${process.pid}`, { flag: 'wx' });
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    await refuseIfOwned();
+    throw new Error('A run that tested this stack was cut short: `mise run stack:down` removes it.');
+  }
+  try {
+    return await tests(args);
+  } finally {
+    await rm(ownerFile, { force: true });
+  }
+}
+
 async function tests(args) {
   const { port } = await readState();
   const proxy = await startProxy(port);
@@ -231,7 +257,7 @@ or your own Chrome, with a profile only for this:
     proxy.stop();
   },
   async test(args) {
-    if ((await exists(stateFile)) && !(await exists(ownerFile))) return tests(args);
+    if (await exists(stateFile)) return testsOfRunning(args);
     await start();
     try {
       const failed = await tests(args);
